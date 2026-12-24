@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { createApp } from '../src/app.js';
 import { openDb } from '../src/db.js';
-import { pauseEnded } from '../src/store.js';
+import { balances, pauseEnded } from '../src/store.js';
 import { addParam, cleanTag, csv, html, isBot, localDay, parseAmount, parseUrl, relativeTime } from '../src/util.js';
 
 const BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0 Safari/537.36';
@@ -211,6 +211,33 @@ test('members see their share, fixed when the sale was made', async () => {
   assert.doesNotMatch(page, /99\.99/, 'the full commission stays private');
 });
 
+test('payments to members are tracked until nothing is owed', async () => {
+  const ana = userRow('ana@example.com');
+  const own = `/admin/members/${ana.id}`;
+  const text = async (client, path) => (await client.get(path)).text();
+  const balance = () => balances(app.db, ana.id).map((row) => [row.currency, row.earned, row.paid, row.owed]);
+  assert.deepEqual(balance(), [['EUR', 4000, 0, 4000]]);
+  assert.match(await text(admin, own), /To be paid: €40\.00/);
+  assert.match(await text(admin, '/admin/overview'), /with money still to be paid/);
+
+  for (const bad of [{ amount: '0' }, { amount: 'x' }, { amount: '-3' }, { currency: 'E' }]) {
+    assert.equal((await admin.post(own, { action: 'pay', amount: '5', currency: 'EUR', ...bad })).status, 422, JSON.stringify(bad));
+  }
+  await admin.post(own, { action: 'pay', amount: '15,50', currency: 'eur', note: 'Bank' });
+  assert.deepEqual(balance(), [['EUR', 4000, 1550, 2450]]);
+  const seen = await text(member, '/links');
+  assert.match(seen, /Paid to you so far: €15\.50\. Still to be paid: €24\.50/);
+
+  await admin.post(own, { action: 'pay', amount: '30', currency: 'EUR' });
+  assert.match(await text(admin, own), /Paid €5\.50 more than earned/);
+  const last = app.db.prepare('SELECT MAX(id) AS id FROM payouts').get().id;
+  await admin.post('/admin/members/1', { action: 'unpay', payout: last });
+  assert.equal(balance()[0][2], 4550, 'only through the member it belongs to');
+  await admin.post(own, { action: 'unpay', payout: last });
+  assert.equal(balance()[0][2], 1550);
+  assert.equal((await member.post(own, { action: 'pay', amount: '5', currency: 'EUR' })).status, 403);
+});
+
 test('members cannot reach or change anything in the admin area', async () => {
   const { id } = siteRow('Shop');
   for (const path of ['/admin/sites', `/admin/sites/${id}`, '/admin/clicks', '/admin/clicks.csv', '/admin/members', '/admin/members/1', '/admin/settings', '/admin/pulse', '/admin/overview', '/admin/sales', '/admin/sales.csv', '/admin/sites.csv']) {
@@ -350,6 +377,27 @@ test('several sites change at once', async () => {
   assert.ok(siteRow('Shop'));
 });
 
+test('links that were already shared survive a new short name', async () => {
+  const save = (name, slug) => admin.post(`/admin/sites/${siteRow(name).id}`, { name, url: `https://${name.toLowerCase()}.example.com`, slug });
+  await admin.post('/admin/sites', { name: 'Before', url: 'https://before.example.com' });
+  await admin.post('/admin/sites', { name: 'Rival', url: 'https://rival.example.com' });
+  await save('Before', 'after');
+  const old = await visitor.get('/go/before');
+  assert.equal(old.status, 302);
+  assert.equal(old.headers.get('location'), 'https://before.example.com/');
+  assert.equal((await visitor.get('/go/after')).status, 302);
+
+  assert.equal((await save('Rival', 'before')).status, 422, 'another site cannot take over a shared link');
+  await admin.post('/admin/sites', { name: 'Before', url: 'https://second.example.com' });
+  assert.equal(app.db.prepare("SELECT slug FROM sites WHERE url = 'https://second.example.com/'").get().slug, 'before-2');
+  app.db.prepare("DELETE FROM sites WHERE url = 'https://second.example.com/'").run();
+
+  assert.equal((await save('Before', 'before')).status, 303, 'a site can go back to its own old name');
+  assert.equal((await visitor.get('/go/after')).status, 302);
+  await admin.post(`/admin/sites/${siteRow('Before').id}/delete`);
+  assert.equal((await visitor.get('/go/after')).status, 404);
+});
+
 test('an offer pauses itself after its last day', async () => {
   const day = (offset) => localDay(Date.now() + offset * 86_400_000);
   assert.equal((await admin.post('/admin/sites', { name: 'Past', url: 'https://past.example.com', ends_on: day(-1) })).status, 422);
@@ -424,6 +472,7 @@ test('a database from the first version is upgraded without losing anything', ()
 test('helpers', () => {
   assert.deepEqual(['12.5', '12,50', '1,234.50', '1.234,50', '1,234', '7', '0', '', '-1', 'x', '1e5'].map(parseAmount), [1250, 1250, 123450, 123450, 123400, 700, 0, null, null, null, null]);
   assert.equal(cleanTag('  my story?&<b> '), 'my-storyb');
+  assert.equal(cleanTag('poveste de vară'), 'poveste-de-vara');
   assert.equal(String(html`<i title="${'"<&'}">${[html`<b>x</b>`, '<']}</i>`), '<i title="&quot;&lt;&amp;"><b>x</b>&lt;</i>');
   assert.equal(addParam('https://a.example.com', 's', 'a b'), 'https://a.example.com?s=a%20b');
   assert.equal(parseUrl('example.com:8080/x'), 'https://example.com:8080/x');
@@ -431,6 +480,9 @@ test('helpers', () => {
   assert.equal(csv([['=1+1', 'a,b', 'say "hi"']]), '\'=1+1,"a,b","say ""hi"""\r\n');
   assert.equal(isBot(BROWSER), false);
   assert.equal(isBot(''), true);
+  assert.equal(isBot('TelegramBot (like TwitterBot)'), true);
+  assert.equal(isBot('Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36 Telegram-Android/11.4 (Google Pixel 8)'), false, 'the Telegram app is a person');
+  assert.equal(isBot('Mozilla/5.0 (Linux; Android 13; CUBOT NOTE 30) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36'), false, 'a phone brand');
   const now = 1e12;
   assert.deepEqual([10, 90, 7200, 86400 * 3].map((s) => relativeTime(now - s * 1000, now)), ['just now', '2 minutes ago', '2 hours ago', '3 days ago']);
 });

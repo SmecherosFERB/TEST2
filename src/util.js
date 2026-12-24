@@ -58,7 +58,7 @@ export function addParam(url, name, value) {
   return `${base}${joiner}${encodeURIComponent(name)}=${encodeURIComponent(value)}${tail}`;
 }
 
-const BOT = /bot\b|bot\/|crawl|spider|slurp|preview|facebookexternalhit|whatsapp|telegram|embedly|headless|lighthouse|monitor|uptime|curl|wget|python|java\/|okhttp|go-http|axios|node-fetch|undici|scrapy|httpclient|libwww/i;
+const BOT = /(?<!cu)bot\b|crawl|spider|slurp|preview|facebookexternalhit|whatsapp|embedly|headless|lighthouse|monitor|uptime|curl|wget|python|java\/|okhttp|go-http|axios|node-fetch|undici|scrapy|httpclient|libwww/i;
 export const isBot = (ua) => !ua || BOT.test(ua);
 
 export function deviceOf(ua) {
@@ -117,7 +117,7 @@ export function parseAmount(text) {
   return hundredths <= 1e11 ? hundredths : null;
 }
 
-export const cleanTag = (text) => (text ?? '').trim().replace(/\s+/g, '-').replace(/[^\w-]/g, '').slice(0, 40);
+export const cleanTag = (text) => (text ?? '').normalize('NFKD').trim().replace(/\s+/g, '-').replace(/[^\w-]/g, '').slice(0, 40);
 
 export function csv(rows) {
   const cell = (value) => {

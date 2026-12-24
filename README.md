@@ -46,6 +46,8 @@ Put it behind HTTPS before using it on the internet.
 
 To back it up, use "Download backup" in Settings. To restore, stop the app, delete `linkdesk.db-wal` and `linkdesk.db-shm` if they exist, put the backup in place of `linkdesk.db`, and start the app again. A database from an older version is upgraded at start.
 
+If an admin forgets their password, run `npm run reset-password -- you@example.com` on the server. It prints a new one. Set `DB_PATH` if you use it for the app.
+
 ## How clicks are counted
 
 - `/go/<site>` is the public link and `/go/<site>/<member code>` is a member's link. Both record the click, then redirect.
@@ -72,7 +74,7 @@ A click is not a sale. Only the affiliate program knows about sales, so there ar
 
 To credit the right member, fill in "Sub-ID parameter" on the site. Each click then passes on `<member code>-<click ID>`, and the program sends it back as `subid`.
 
-"Member share" in Settings decides which part of a commission members see as theirs. It is saved with each sale, so a later change does not affect earlier ones. Linkdesk does not pay anyone.
+"Member share" in Settings decides which part of a commission members see as theirs. It is saved with each sale, so a later change does not affect earlier ones. The member's page shows how much is still to be paid from approved sales. Linkdesk does not move money: pay the member yourself, then note the payment there.
 
 ## Tests
 

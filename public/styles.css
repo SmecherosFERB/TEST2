@@ -260,6 +260,7 @@ g:hover > .bar { fill: var(--click-hover); }
   .filters .pick { flex: 1 1 calc(50% - 6px); width: auto; }
   .directory a { grid-template-columns: 1fr; }
   .pair { grid-template-columns: 1fr; gap: 24px; }
+  .count { padding-bottom: 8px; }
   .move { width: 100%; margin: 0; }
   .move input { flex: 1; }
   .top { column-gap: 16px; }

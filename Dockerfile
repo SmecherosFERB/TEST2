@@ -4,6 +4,7 @@ WORKDIR /app
 COPY package.json server.js ./
 COPY src ./src
 COPY public ./public
+COPY scripts ./scripts
 RUN mkdir data && chown node:node data
 USER node
 ENV PORT=3000 DB_PATH=/app/data/linkdesk.db

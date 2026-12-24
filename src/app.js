@@ -172,7 +172,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     if (/prefetch|prerender/i.test(`${req.headers['sec-purpose'] ?? ''} ${req.headers.purpose ?? ''}`)) {
       return send(ctx, 503, '');
     }
-    const site = db.prepare('SELECT * FROM sites WHERE slug = ?').get(slug);
+    const site = store.siteBySlug(db, slug);
     const member = code ? db.prepare("SELECT * FROM users WHERE code = ? AND status = 'active'").get(code) : null;
     if (!site || (code && !member)) throw new HttpError(404, 'This link does not exist', 'It may have been removed or mistyped.');
     if (site.status !== 'active') throw new HttpError(410, 'This link is paused', 'The offer is not available right now.');
@@ -310,13 +310,15 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
 
   const membersPage = (ctx, form = {}, status = 200) => {
     const q = (ctx.query.get('q') ?? '').trim().slice(0, 100);
-    return page(ctx, views.adminMembers(ctx, { users: store.listUsers(db, q), q, values: {}, errors: {}, ...form }), status);
+    return page(ctx, views.adminMembers(ctx, { users: store.listUsers(db, q), balances: store.balances(db), q, values: {}, errors: {}, ...form }), status);
   };
 
-  function memberPage(ctx, member, { values, errors = {} } = {}, status = 200) {
+  function memberPage(ctx, member, { values, payment, errors = {} } = {}, status = 200) {
     const filter = { member: member.id };
     return page(ctx, views.adminMember(ctx, {
-      member, errors, values: values ?? member,
+      member, errors, values: values ?? member, payment,
+      balance: store.balances(db, member.id),
+      payouts: store.listPayouts(db, member.id),
       totals: store.countClicks(db, filter),
       daily: store.dailyTotals(db, 30, member.id),
       sites: store.rank(db, 'sites', 30, { userId: member.id }),
@@ -441,6 +443,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
         sources: store.rank(db, 'sources', 30, { userId: ctx.user.id }),
         sales: store.sumSales(db, mine),
         latestSales: store.listSales(db, mine, 10),
+        balance: store.balances(db, ctx.user.id),
         filter, categories: store.categories(db),
         daily: store.dailyBySite(db, 14, { userId: ctx.user.id }),
         totals: store.countClicks(db, { member: ctx.user.id }),
@@ -492,8 +495,8 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       return redirect(ctx, ctx.body.get('again') ? '/admin/sites/new?ok=added' : '/admin/sites?sort=newest&ok=added');
     }],
     ['GET', /^\/admin\/sites\.csv$/, 'admin', (ctx) => sendCsv(ctx, 'sites', [
-      ['Name', 'Link', 'Category', 'Commission', 'Status', 'Tracked link', 'Clicks', 'Visitors', 'Last clicked'],
-      ...store.listSites(db, sitesQuery(ctx.query)).map((s) => [s.name, s.url, s.category, s.commission, s.status,
+      ['Name', 'Link', 'Category', 'Commission', 'Status', 'Last day', 'Tracked link', 'Clicks', 'Visitors', 'Last clicked'],
+      ...store.listSites(db, sitesQuery(ctx.query)).map((s) => [s.name, s.url, s.category, s.commission, s.status, s.ends_on,
         `${ctx.base}/go/${s.slug}`, s.total, s.visitors, s.last ? exactTime(s.last) : 'Never']),
     ])],
     ['POST', /^\/admin\/sites\/bulk$/, 'admin', (ctx) => {
@@ -614,6 +617,15 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       const own = `/admin/members/${user.id}`;
       // Approving from the list stays on the list; everything else happens on the member's page.
       const done = (code) => backTo(ctx, ctx.body.get('from') === 'list' ? '/admin/members' : own, code);
+      if (action === 'pay') {
+        const { values, errors } = store.addPayout(db, user.id, ctx.body);
+        if (Object.keys(errors).length) return memberPage(ctx, user, { payment: values, errors }, 422);
+        return done('paid');
+      }
+      if (action === 'unpay') {
+        db.prepare('DELETE FROM payouts WHERE id = ? AND user_id = ?').run(Number(ctx.body.get('payout')) || 0, user.id);
+        return done('unpaid');
+      }
       // An admin cannot lock themselves out, so there is always at least one working admin.
       if (user.id === ctx.user.id) return done('self');
       if (action === 'edit') {
@@ -716,7 +728,10 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     }
   }
 
-  const server = createServer(handle);
+  const server = createServer((req, res) => {
+    // Only reached when even the error page cannot be made, such as when the disk is full.
+    handle(req, res).catch((error) => { console.error(error); res.destroy(); });
+  });
   server.on('close', () => { clearInterval(timer); db.close(); });
   return { server, db, setupPath: setupToken ? `/setup/${setupToken}` : '' };
 }

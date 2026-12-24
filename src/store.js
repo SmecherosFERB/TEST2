@@ -123,11 +123,19 @@ export function pruneClicks(db, days) {
   if (days > 0) db.prepare('DELETE FROM clicks WHERE ts < ?').run(startOfDaysAgo(days));
 }
 
+/** Whether another site uses this short name, now or in links shared earlier. */
+const slugTaken = (db, slug, ownId) => Boolean(db.prepare(
+  'SELECT 1 FROM sites WHERE slug = ? AND id <> ? UNION ALL SELECT 1 FROM old_slugs WHERE slug = ? AND site_id <> ?',
+).get(slug, ownId, slug, ownId));
+
+export const siteBySlug = (db, slug) =>
+  db.prepare('SELECT * FROM sites WHERE slug = ?').get(slug)
+  ?? db.prepare('SELECT s.* FROM old_slugs o JOIN sites s ON s.id = o.site_id WHERE o.slug = ?').get(slug);
+
 function freeSlug(db, wanted, ownId = 0) {
   const base = wanted || 'site';
-  const taken = db.prepare('SELECT 1 FROM sites WHERE slug = ? AND id <> ?');
   let slug = base;
-  for (let n = 2; taken.get(slug, ownId); n += 1) slug = `${base}-${n}`;
+  for (let n = 2; slugTaken(db, slug, ownId); n += 1) slug = `${base}-${n}`;
   return slug;
 }
 
@@ -161,8 +169,8 @@ export function readSite(db, body, ownId = 0) {
   } else if (values.ends_on && values.status === 'active' && values.ends_on < localDay(Date.now())) {
     errors.ends_on = 'This day has passed. Pick a later one, or leave it empty.';
   }
-  if (values.slug && db.prepare('SELECT 1 FROM sites WHERE slug = ? AND id <> ?').get(values.slug, ownId)) {
-    errors.slug = 'Another site already uses this short name.';
+  if (values.slug && slugTaken(db, values.slug, ownId)) {
+    errors.slug = 'Another site uses this short name, or used it before.';
   }
   return { values, errors };
 }
@@ -180,7 +188,12 @@ export function addSite(db, values) {
 }
 
 export function updateSite(db, id, values) {
+  const before = db.prepare('SELECT slug FROM sites WHERE id = ?').get(id).slug;
   const row = { ...values, slug: freeSlug(db, values.slug || slugify(values.name), id) };
+  if (row.slug !== before) {
+    db.prepare('INSERT OR IGNORE INTO old_slugs (slug, site_id) VALUES (?, ?)').run(before, id);
+    db.prepare('DELETE FROM old_slugs WHERE slug = ?').run(row.slug);
+  }
   db.prepare(`UPDATE sites SET ${SITE_FIELDS.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
     .run(...SITE_FIELDS.map((f) => row[f]), Date.now(), id);
 }
@@ -304,6 +317,7 @@ export function attention(db) {
   return {
     members: one("SELECT COUNT(*) AS n FROM users WHERE status = 'pending'"),
     sales: one("SELECT COUNT(*) AS n FROM sales WHERE status = 'pending'"),
+    owed: new Set(balances(db).filter((row) => row.owed > 0).map((row) => row.user_id)).size,
     ending: db.prepare("SELECT id, name, ends_on FROM sites WHERE status = 'active' AND ends_on <> '' AND ends_on <= ? ORDER BY ends_on LIMIT 5").all(localDay(Date.now() + 7 * 86_400_000)),
     unclicked: one(`SELECT COUNT(*) AS n FROM sites s WHERE status = 'active' AND created_at < ?
       AND NOT EXISTS (SELECT 1 FROM clicks c WHERE c.site_id = s.id AND c.bot = 0)`, Date.now() - 7 * 86_400_000),
@@ -419,4 +433,40 @@ export function recordPostback(db, site, params, { currency, share }) {
   const userId = click ? click.user_id : memberCode ? db.prepare('SELECT id FROM users WHERE code = ?').get(memberCode)?.id ?? null : null;
   addSale(db, { site_id: site.id, user_id: userId, click_id: click?.id, ts: Date.now(), amount, currency: code, reference, status, share, origin: 'postback' });
   return null;
+}
+
+// ---------- payments to members ----------
+
+/**
+ * What each member earned from approved sales, was paid, and is still owed.
+ * One row per member and currency. owed is negative after a paid sale is rejected.
+ */
+export function balances(db, userId = null) {
+  const mine = userId ? 'AND user_id = ?' : '';
+  return db.prepare(`
+    SELECT user_id, currency, SUM(earned) AS earned, SUM(paid) AS paid, SUM(earned) - SUM(paid) AS owed FROM (
+      SELECT x.user_id, x.currency, ${SHARE} AS earned, 0 AS paid FROM sales x
+      WHERE x.status = 'approved' AND x.user_id IS NOT NULL ${mine}
+      UNION ALL
+      SELECT user_id, currency, 0, amount FROM payouts WHERE 1 = 1 ${mine}
+    ) GROUP BY user_id, currency HAVING SUM(earned) > 0 OR SUM(paid) > 0 ORDER BY user_id, currency
+  `).all(...(userId ? [userId, userId] : []));
+}
+
+export const listPayouts = (db, userId) =>
+  db.prepare('SELECT * FROM payouts WHERE user_id = ? ORDER BY ts DESC, id DESC').all(userId);
+
+/** Checks and stores a payment. Returns { values, errors }. */
+export function addPayout(db, userId, body) {
+  const text = (key, max) => (body.get(key) ?? '').trim().slice(0, max);
+  const values = { amount: text('amount', 20), currency: text('currency', 3).toUpperCase(), note: text('note', 100) };
+  const amount = parseAmount(values.amount);
+  const errors = {};
+  if (!amount) errors.amount = 'Enter the amount you paid, like 12.50.';
+  if (!/^[A-Z]{3}$/.test(values.currency)) errors.currency = 'Use a three-letter code, like EUR.';
+  if (!Object.keys(errors).length) {
+    db.prepare('INSERT INTO payouts (user_id, ts, amount, currency, note) VALUES (?, ?, ?, ?, ?)')
+      .run(userId, Date.now(), amount, values.currency, values.note);
+  }
+  return { values, errors };
 }

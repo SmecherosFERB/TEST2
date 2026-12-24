@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/app.js';
 import { hashPassword } from '../src/auth.js';
 import { setValue } from '../src/db.js';
-import { addSale, addSite, addUser, recordClick } from '../src/store.js';
+import { addPayout, addSale, addSite, addUser, balances, recordClick } from '../src/store.js';
 
 const port = Number(process.env.PORT) || 3000;
 const dir = mkdtempSync(join(tmpdir(), 'linkdesk-demo-'));
@@ -54,6 +54,9 @@ clicks.sort((a, b) => a.ts - b.ts).forEach((click, i) => {
     });
   }
 });
+
+const [ana] = balances(db, members[0]);
+if (ana) addPayout(db, members[0], new URLSearchParams({ amount: (ana.owed / 200).toFixed(2), currency: 'EUR', note: 'Bank transfer' }));
 
 const stop = (code) => {
   rmSync(dir, { recursive: true, force: true });

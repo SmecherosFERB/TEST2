@@ -112,6 +112,20 @@ const STEPS = [
   },
   // The last day of an offer, as YYYY-MM-DD in local time. Empty means it has no end.
   (db) => db.exec("ALTER TABLE sites ADD COLUMN ends_on TEXT NOT NULL DEFAULT ''"),
+  // Short names a site had before, so links that were already shared keep working.
+  (db) => db.exec('CREATE TABLE old_slugs (slug TEXT PRIMARY KEY, site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE)'),
+  // Money the admin has paid to members. amount is in hundredths.
+  (db) => db.exec(`
+    CREATE TABLE payouts (
+      id INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      ts INTEGER NOT NULL,
+      amount INTEGER NOT NULL,
+      currency TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX payouts_user ON payouts (user_id, ts);
+  `),
 ];
 
 /** Brings an older database up to date. Each step runs once, tracked by user_version. */

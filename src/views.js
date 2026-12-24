@@ -5,7 +5,7 @@ const TOASTS = {
   welcome: 'Admin account created', added: 'Site added', imported: 'Sites added', saved: 'Changes saved',
   deleted: 'Site deleted', member: 'Member added', password: 'Password changed',
   self: 'You cannot change your own access here', bulk: 'Changes saved', none: 'No sites selected',
-  memberdeleted: 'Member deleted', sale: 'Sale added', saledeleted: 'Sale deleted', postback: 'New address created',
+  memberdeleted: 'Member deleted', paid: 'Payment saved', unpaid: 'Payment removed', sale: 'Sale added', saledeleted: 'Sale deleted', postback: 'New address created',
 };
 
 const number = (n) => n.toLocaleString('en-US');
@@ -148,6 +148,9 @@ const SALE = { pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
 /** Amounts for one status, for example "€120.00 and $15.00". */
 const amounts = (sums, status, key = 'amount') =>
   sums.filter((row) => row.status === status).map((row) => formatMoney(row[key], row.currency)).join(' and ');
+/** Adds up one column of the balance rows, such as "€12.00 + $3.00". Empty when there is nothing. */
+const money = (rows, key) => rows.filter((row) => row[key] > 0).map((row) => formatMoney(row[key], row.currency)).join(' + ');
+
 const saleCount = (sums, ...statuses) =>
   sums.filter((row) => statuses.includes(row.status)).reduce((total, row) => total + row.n, 0);
 
@@ -252,7 +255,7 @@ export const account = (ctx, { errors }) => layout(ctx, {
 
 // ---------- member ----------
 
-function memberSales(sums, latest) {
+function memberSales(sums, latest, balance) {
   const shown = latest.some((sale) => sale.share > 0);
   const lines = ['approved', 'pending'].map((status) => {
     const n = saleCount(sums, status);
@@ -261,6 +264,7 @@ function memberSales(sums, latest) {
   }).filter(Boolean);
   return html`<section><h2>Your sales</h2>
     ${lines.length ? html`<p class="lead">${lines.join('. ')}.</p>` : ''}
+    ${money(balance, 'paid') ? html`<p class="lead">Paid to you so far: ${money(balance, 'paid')}.${money(balance, 'owed') ? ` Still to be paid: ${money(balance, 'owed')}.` : ''}</p>` : ''}
     ${latest.length ? html`<table class="rows compact"><thead><tr><th>Date</th><th>Site</th>${shown ? html`<th class="num">For you</th>` : ''}<th>Status</th></tr></thead>
       <tbody>${latest.map((sale) => html`<tr class="${sale.status === 'rejected' ? 'off' : ''}"><td class="main">${localDay(sale.ts)}</td><td data-label="Site">${sale.site_name}</td>
         ${shown ? html`<td class="num" data-label="For you">${sale.share ? formatMoney(sale.member_amount, sale.currency) : ''}</td>` : ''}
@@ -268,7 +272,7 @@ function memberSales(sums, latest) {
       : html`<p class="none">Sales from your links appear here once the admin or the affiliate program reports them.</p>`}</section>`;
 }
 
-export function memberLinks(ctx, { sites, pager, filter, label, categories, daily, totals, sources, sales, latestSales }) {
+export function memberLinks(ctx, { sites, pager, filter, label, categories, daily, totals, sources, sales, latestSales, balance }) {
   const max = Math.max(1, ...sites.flatMap((s) => daily.get(s.id)));
   const filtered = filter.q || filter.category;
   return layout(ctx, {
@@ -293,7 +297,7 @@ export function memberLinks(ctx, { sites, pager, filter, label, categories, dail
       </tr>`)}</tbody></table>${pageLinks(ctx, pager)}`
       : filtered ? empty('Nothing matches', 'Try a shorter word or another category.')
         : empty('No sites yet', 'Your links appear here as soon as the admin adds sites.')}</div>
-    ${totals.total || latestSales.length ? html`<div class="columns two">${ranking('Where your clicks came from, last 30 days', sources)}${memberSales(sales, latestSales)}</div>` : ''}`,
+    ${totals.total || latestSales.length || balance.length ? html`<div class="columns two">${ranking('Where your clicks came from, last 30 days', sources)}${memberSales(sales, latestSales, balance)}</div>` : ''}`,
   });
 }
 
@@ -305,6 +309,7 @@ export function adminOverview(ctx, { days, totals, before, daily, sales, attenti
     proxyIgnored && html`<li>Linkdesk seems to run behind a proxy, so all visitors look like one and some clicks are not counted. Start it with <b>TRUST_PROXY=1</b> to fix this.</li>`,
     attention.members && html`<li><a href="/admin/members">${plural(attention.members, 'member')}</a> waiting for approval</li>`,
     attention.sales && html`<li><a href="/admin/sales?status=pending&days=0">${plural(attention.sales, 'sale')}</a> still pending</li>`,
+    attention.owed && html`<li><a href="/admin/members">${plural(attention.owed, 'member')}</a> with money still to be paid</li>`,
     ...attention.ending.map((site) => html`<li><a href="/admin/sites/${site.id}">${site.name}</a> ends ${site.ends_on === localDay(Date.now()) ? 'today' : `on ${DAY(site.ends_on)}`}</li>`),
     attention.unclicked && html`<li><a href="/admin/sites?clicked=no&status=active">${plural(attention.unclicked, 'active site')}</a> never clicked in over a week</li>`,
   ].filter(Boolean);
@@ -390,7 +395,7 @@ function siteFields({ values, errors, categories }) {
     ${field({ label: 'Description', name: 'description', value: values.description, hint: 'Shown on the public page', attrs: html`maxlength="300" rows="2"`, area: true })}
     ${field({ label: 'Private notes', name: 'notes', value: values.notes, hint: 'Only admins see this', attrs: html`maxlength="2000" rows="3"`, area: true })}
     <details ${values.slug && errors.slug || values.subid_param || errors.subid_param ? 'open' : ''}><summary>Link options</summary>
-      ${field({ label: 'Short name in the link', name: 'slug', value: values.slug, error: errors.slug, hint: 'Links you already shared stop working if you change this', attrs: html`maxlength="60" autocomplete="off" spellcheck="false"` })}
+      ${field({ label: 'Short name in the link', name: 'slug', value: values.slug, error: errors.slug, hint: 'Links you already shared keep working if you change this', attrs: html`maxlength="60" autocomplete="off" spellcheck="false"` })}
       ${field({ label: 'Sub-ID parameter', name: 'subid_param', value: values.subid_param, error: errors.subid_param, hint: 'If the program supports it (often “subid” or “aff_sub”), each click sends the member code and click number, so you can match sales to members', attrs: html`maxlength="40" autocomplete="off" spellcheck="false"` })}
     </details>
     ${field({ label: 'Last day of the offer', name: 'ends_on', type: 'date', value: values.ends_on, error: errors.ends_on, hint: 'Leave empty if it has no end. The link pauses itself after this day' })}
@@ -531,7 +536,7 @@ export function adminSales(ctx, { filter, sales, sums, sites, members }) {
         <td data-label="Site"><a href="/admin/sites/${sale.site_id}">${sale.site_name}</a></td>
         <td data-label="Shared by">${sale.member_name ?? 'Public page'}</td>
         <td data-label="Order number" class="wrap">${sale.reference || 'None'}</td>
-        <td data-label="Commission" class="num">${formatMoney(sale.amount, sale.currency)}${sale.share && sale.user_id ? html`<span class="sub">${formatMoney(sale.member_amount, sale.currency)} for member</span>` : ''}</td>
+        <td data-label="Commission" class="num">${formatMoney(sale.amount, sale.currency)}${sale.share && sale.user_id && sale.status !== 'rejected' ? html`<span class="sub">${formatMoney(sale.member_amount, sale.currency)} for member</span>` : ''}</td>
         <td data-label="Status">${SALE[sale.status]}</td>
         <td class="end"><div class="actions">${sale.status === 'pending' ? [quick(sale, 'approved', 'Approve'), quick(sale, 'rejected', 'Reject')] : ''}<a class="button" href="/admin/sales/${sale.id}">Edit</a></div></td>
       </tr>`)}</tbody></table>
@@ -573,7 +578,8 @@ const ACCESS = { active: '', pending: 'Waiting for approval', suspended: 'Suspen
 const memberAction = (ctx, member, action, label, { cls = '', confirm = '', from = '' } = {}) => html`<form method="post" action="/admin/members/${member.id}" ${confirm ? html`data-confirm="${confirm}"` : ''}>${csrf(ctx)}
   ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<button name="action" value="${action}" class="${cls}">${label}</button></form>`;
 
-export function adminMembers(ctx, { users, q, values, errors }) {
+export function adminMembers(ctx, { users, balances, q, values, errors }) {
+  const owed = (user) => money(balances.filter((row) => row.user_id === user.id), 'owed');
   return layout(ctx, {
     title: 'Members', wide: true,
     body: html`
@@ -586,23 +592,44 @@ export function adminMembers(ctx, { users, q, values, errors }) {
         <button class="primary">Add member</button></form></details>
     <form class="filters" role="search" data-live><input type="search" name="q" value="${q}" placeholder="Search name or email" aria-label="Search members"><button class="nojs">Search</button></form>
     <div id="results">${users.length ? html`<table class="rows">
-      <thead><tr><th>Member</th><th>Access</th><th class="num">Clicks</th><th>Last click</th><th><span class="sr">Actions</span></th></tr></thead>
+      <thead><tr><th>Member</th><th>Access</th><th class="num">Clicks</th><th>Last click</th>${balances.length ? html`<th class="num">To be paid</th>` : ''}<th><span class="sr">Actions</span></th></tr></thead>
       <tbody>${users.map((user) => html`<tr>
         <td class="main"><a href="/admin/members/${user.id}"><strong>${user.name}</strong></a>${user.id === ctx.user.id ? ' (you)' : ''}<span class="sub">${user.email}</span></td>
         <td data-label="Access">${user.role === 'admin' ? 'Admin' : 'Member'}${ACCESS[user.status] ? html`<span class="sub state">${ACCESS[user.status]}</span>` : ''}</td>
         <td class="num" data-label="Clicks">${number(user.total)}</td>
         <td data-label="Last click">${lastClicked(user.last)}</td>
+        ${balances.length ? html`<td class="num" data-label="To be paid">${owed(user) || 'Nothing'}</td>` : ''}
         <td class="end"><div class="actions">${user.status === 'pending' ? memberAction(ctx, user, 'activate', 'Approve', { cls: 'primary', from: 'list' }) : ''}
           <a class="button" href="/admin/members/${user.id}" aria-label="Open ${user.name}">Open</a></div></td></tr>`)}</tbody></table>`
       : empty('Nobody matches', 'Try part of the name or email.')}</div>`,
   });
 }
 
-export function adminMember(ctx, { member, values, errors, totals, daily, sites, sources, recent, sales }) {
+function payments(ctx, { member, balance, payouts, payment, errors }) {
+  if (!balance.length && !payouts.length) return '';
+  const next = balance.find((row) => row.owed > 0);
+  const over = balance.filter((row) => row.owed < 0).map((row) => formatMoney(-row.owed, row.currency)).join(' + ');
+  const shown = payment ?? { amount: next ? (next.owed / 100).toFixed(2) : '', currency: next?.currency ?? ctx.settings.currency };
+  return html`<h2 class="next">Payments</h2>
+    <p class="lead">Earned ${money(balance, 'earned') || 'nothing yet'}, ${money(balance, 'paid') ? `${money(balance, 'paid')} paid` : 'nothing paid yet'}. ${next
+      ? html`<strong>To be paid: ${money(balance, 'owed')}</strong>` : 'Nothing left to pay.'}${over ? ` Paid ${over} more than earned.` : ''}</p>
+    <p class="hint gap">Pay the member yourself, then note it here. Linkdesk does not move money.</p>
+    <form method="post" action="/admin/members/${member.id}" class="stack">${csrf(ctx)}<input type="hidden" name="action" value="pay">
+      <div class="pair">
+        ${field({ label: 'Amount paid', name: 'amount', value: shown.amount, error: errors.amount, attrs: html`required inputmode="decimal" maxlength="20" autocomplete="off"` })}
+        ${field({ label: 'Currency', name: 'currency', value: shown.currency, error: errors.currency, attrs: html`required maxlength="3" autocomplete="off" spellcheck="false"` })}</div>
+      ${field({ label: 'Note', name: 'note', value: shown.note, attrs: html`maxlength="100" placeholder="Optional, such as bank transfer" autocomplete="off"` })}
+      <button>Save payment</button></form>
+    ${payouts.length ? html`<table class="rows compact gap"><thead><tr><th>Paid on</th><th class="num">Amount</th><th>Note</th><th><span class="sr">Actions</span></th></tr></thead>
+      <tbody>${payouts.map((row) => html`<tr><td class="main">${localDay(row.ts)}</td><td class="num" data-label="Amount">${formatMoney(row.amount, row.currency)}</td><td data-label="Note" class="wrap">${row.note || 'None'}</td>
+        <td class="end"><form method="post" action="/admin/members/${member.id}" data-confirm="Remove this payment of ${formatMoney(row.amount, row.currency)}?">${csrf(ctx)}<input type="hidden" name="payout" value="${row.id}"><button name="action" value="unpay" class="plain" aria-label="Remove payment of ${formatMoney(row.amount, row.currency)}">Remove</button></form></td></tr>`)}</tbody></table>` : ''}`;
+}
+
+export function adminMember(ctx, { member, values, errors, totals, daily, sites, sources, recent, sales, balance, payouts, payment }) {
   const self = member.id === ctx.user.id;
   const act = (action, label, options) => memberAction(ctx, member, action, label, options);
   const access = { active: member.role === 'admin' ? 'Admin' : 'Member' }[member.status] ?? ACCESS[member.status];
-  const money = ['approved', 'pending'].map((status) => amounts(sales, status) && `${amounts(sales, status)} ${status}`).filter(Boolean).join(', ');
+  const commission = ['approved', 'pending'].map((status) => amounts(sales, status) && `${amounts(sales, status)} ${status}`).filter(Boolean).join(', ');
   const made = saleCount(sales, 'approved', 'pending');
   return layout(ctx, {
     title: member.name, wide: true,
@@ -610,7 +637,7 @@ export function adminMember(ctx, { member, values, errors, totals, daily, sites,
     <p class="back"><a href="/admin/members">All members</a></p>
     <div class="head"><div><h1>${member.name}</h1><p class="lead">${access}. ${totals.total
       ? html`<a href="/admin/clicks?member=${member.id}&days=0">${plural(totals.total, 'click')}</a> from ${plural(totals.visitors, 'visitor')}`
-      : 'No clicks yet'}${made ? html`, <a href="/admin/sales?member=${member.id}&days=0">${plural(made, 'sale')}</a>: ${money}` : ''}.</p></div>
+      : 'No clicks yet'}${made ? html`, <a href="/admin/sales?member=${member.id}&days=0">${plural(made, 'sale')}</a>: ${commission}` : ''}.</p></div>
       ${member.status === 'pending' ? act('activate', 'Approve', { cls: 'primary' }) : ''}</div>
     <div class="split">
       <section aria-label="Edit member">
@@ -630,7 +657,7 @@ export function adminMember(ctx, { member, values, errors, totals, daily, sites,
           ${member.status === 'suspended' ? act('activate', 'Restore access')
             : act('suspend', member.status === 'pending' ? 'Reject' : 'Suspend', { confirm: `Suspend ${member.name}? They cannot log in and their links stop working until you restore access.` })}
         </div>
-        <div class="danger">${act('delete', 'Delete member', { cls: 'plain', confirm: `Delete ${member.name}? Their links stop working. Their clicks and sales stay, shown as Public page.` })}</div>`}
+        <div class="danger">${act('delete', 'Delete member', { cls: 'plain', confirm: `Delete ${member.name}? Their links stop working. Their clicks and sales stay, shown as Public page.${payouts.length ? ' Their payment history is deleted.' : ''}` })}</div>`}
       </section>
       <section aria-label="Clicks">
         <h2>Clicks, last 30 days</h2>
@@ -639,6 +666,7 @@ export function adminMember(ctx, { member, values, errors, totals, daily, sites,
         <div class="head small"><h2>Latest clicks</h2><a href="/admin/clicks?member=${member.id}&days=0">See all</a></div>
         <table class="rows compact"><thead><tr><th>When</th><th>Site</th><th>Came from</th><th>Device</th></tr></thead>
           <tbody>${recent.map((c) => html`<tr><td class="main">${when(c.ts)}</td><td data-label="Site">${c.site_name}</td><td data-label="Came from">${cameFrom(c)}</td><td data-label="Device">${c.device}</td></tr>`)}</tbody></table>` : ''}
+        ${payments(ctx, { member, balance, payouts, payment, errors })}
       </section>
     </div>`,
   });
