@@ -49,7 +49,8 @@ document.addEventListener('keydown', (event) => {
 
 document.addEventListener('submit', async (event) => {
   const form = event.target;
-  if (form.dataset.confirm && !confirm(form.dataset.confirm)) return event.preventDefault();
+  const question = event.submitter?.dataset.confirm ?? form.dataset.confirm;
+  if (question && !confirm(question)) return event.preventDefault();
   if (!form.hasAttribute('data-toggle')) return undefined;
   event.preventDefault();
   const button = $('button', form);
@@ -69,6 +70,26 @@ document.addEventListener('submit', async (event) => {
   return button.focus();
 });
 
+// Selecting sites shows what can be done with them.
+function updateSelection() {
+  const bulk = $('#bulk');
+  if (!bulk) return;
+  const boxes = [...document.querySelectorAll('input[form=bulk][name=id]')];
+  const count = boxes.filter((box) => box.checked).length;
+  const all = $('[data-all]');
+  all.checked = count > 0 && count === boxes.length;
+  all.indeterminate = count > 0 && count < boxes.length;
+  bulk.classList.toggle('on', count > 0);
+  $('[data-selected]', bulk).textContent = `${count} selected`;
+}
+document.addEventListener('change', (event) => {
+  if (event.target.matches('[data-all]')) {
+    for (const box of document.querySelectorAll('input[form=bulk][name=id]')) box.checked = event.target.checked;
+  }
+  if (event.target.matches('[data-all], input[form=bulk]')) updateSelection();
+});
+updateSelection();
+
 // Filters update the results while you type, and keep the address shareable.
 let request;
 async function refresh(form) {
@@ -85,6 +106,7 @@ async function refresh(form) {
     if (!res.ok || res.redirected) return location.assign(url);
     const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
     results.replaceWith($('#results', doc));
+    updateSelection();
     const link = $('#export');
     if (link) link.href = $('#export', doc).getAttribute('href');
     history.replaceState(null, '', url);
@@ -97,7 +119,7 @@ for (const form of document.querySelectorAll('form[data-live]')) {
   let timer;
   form.addEventListener('input', (event) => {
     clearTimeout(timer);
-    timer = setTimeout(() => refresh(form), event.target.type === 'search' ? 220 : 0);
+    timer = setTimeout(() => refresh(form), ['search', 'text'].includes(event.target.type) ? 220 : 0);
   });
   form.addEventListener('submit', (event) => { event.preventDefault(); clearTimeout(timer); refresh(form); });
 }

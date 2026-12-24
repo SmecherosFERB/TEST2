@@ -102,6 +102,23 @@ export const startOfDaysAgo = (count, now = Date.now()) => {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() - (count - 1)).getTime();
 };
 
+export const formatMoney = (hundredths, currency) =>
+  new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(hundredths / 100);
+
+/** Reads 12.5, 12,50 or 1,234.50 as hundredths. Returns null when it is not a positive amount. */
+export function parseAmount(text) {
+  let value = text.trim().replace(/\s/g, '');
+  const comma = value.lastIndexOf(',');
+  const dot = value.lastIndexOf('.');
+  if (comma > dot && (dot >= 0 || value.length - comma <= 3)) value = value.replaceAll('.', '').replace(',', '.');
+  else value = value.replaceAll(',', '');
+  if (!/^\d+(\.\d+)?$/.test(value)) return null;
+  const hundredths = Math.round(Number(value) * 100);
+  return hundredths <= 1e11 ? hundredths : null;
+}
+
+export const cleanTag = (text) => (text ?? '').trim().replace(/\s+/g, '-').replace(/[^\w-]/g, '').slice(0, 40);
+
 export function csv(rows) {
   const cell = (value) => {
     let text = String(value ?? '');

@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { randomCode } from './util.js';
 
 export const DEFAULT_SETTINGS = {
   site_name: 'Linkdesk',
@@ -9,6 +10,8 @@ export const DEFAULT_SETTINGS = {
   public_page: 'on',
   registration: 'approval', // open | approval | closed
   retention_days: '365', // 0 keeps clicks forever
+  currency: 'EUR',
+  member_share: '0', // percent of each commission shown to the member as theirs; 0 hides amounts
 };
 
 export function openDb(path) {
@@ -69,7 +72,49 @@ export function openDb(path) {
     CREATE INDEX IF NOT EXISTS clicks_user ON clicks (user_id, ts);
     CREATE INDEX IF NOT EXISTS clicks_ts ON clicks (ts);
   `);
+  migrate(db);
   return db;
+}
+
+/** Brings an older database up to date. Each step runs once, tracked by user_version. */
+function migrate(db) {
+  if (db.prepare('PRAGMA user_version').get().user_version >= 1) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`
+      ALTER TABLE sites ADD COLUMN postback_key TEXT NOT NULL DEFAULT '';
+      ALTER TABLE clicks ADD COLUMN tag TEXT NOT NULL DEFAULT '';
+
+      -- amount is in hundredths. share is the member's percentage when the sale was made.
+      -- click_id has no foreign key, because old clicks are deleted while sales are kept.
+      CREATE TABLE sales (
+        id INTEGER PRIMARY KEY,
+        site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+        user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        click_id INTEGER,
+        ts INTEGER NOT NULL,
+        amount INTEGER NOT NULL,
+        currency TEXT NOT NULL,
+        reference TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+        share INTEGER NOT NULL DEFAULT 0,
+        origin TEXT NOT NULL CHECK (origin IN ('manual', 'postback'))
+      );
+      CREATE UNIQUE INDEX sales_reference ON sales (site_id, reference) WHERE reference <> '';
+      CREATE INDEX sales_ts ON sales (ts);
+      CREATE INDEX sales_user ON sales (user_id, ts);
+
+      -- These hold everything the site and member lists count, so SQLite never reads the clicks themselves.
+      CREATE INDEX clicks_site_totals ON clicks (site_id, bot, visitor, ts);
+      CREATE INDEX clicks_user_totals ON clicks (user_id, bot, ts);
+    `);
+    const setKey = db.prepare('UPDATE sites SET postback_key = ? WHERE id = ?');
+    for (const { id } of db.prepare('SELECT id FROM sites').all()) setKey.run(randomCode(24), id);
+    db.exec('CREATE UNIQUE INDEX sites_postback ON sites (postback_key); PRAGMA user_version = 1; COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 export function getSettings(db) {

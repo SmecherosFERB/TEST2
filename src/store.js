@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { sha256 } from './auth.js';
 import { getValue, setValue } from './db.js';
-import { domainOf, lastDays, localDay, parseUrl, randomCode, slugify, startOfDaysAgo } from './util.js';
+import { domainOf, lastDays, localDay, parseAmount, parseUrl, randomCode, slugify, startOfDaysAgo } from './util.js';
 
 const like = (text) => `%${text.replace(/[\\%_]/g, '\\$&')}%`;
 
@@ -73,7 +73,7 @@ export function dailyBySite(db, days, { siteId = null, userId = null } = {}) {
 
 const CLICK_FROM = `FROM clicks c JOIN sites s ON s.id = c.site_id LEFT JOIN users u ON u.id = c.user_id`;
 
-function clickWhere({ siteId, member, days, bots }) {
+function clickWhere({ siteId, member, days, bots, beforeId }) {
   const where = ['1 = 1'];
   const args = [];
   if (!bots) where.push('c.bot = 0');
@@ -81,6 +81,7 @@ function clickWhere({ siteId, member, days, bots }) {
   if (member === 'public') where.push('c.user_id IS NULL');
   else if (member) { where.push('c.user_id = ?'); args.push(member); }
   if (days) { where.push('c.ts >= ?'); args.push(startOfDaysAgo(days)); }
+  if (beforeId) { where.push('c.id < ?'); args.push(beforeId); }
   return { sql: where.join(' AND '), args };
 }
 
@@ -112,10 +113,10 @@ export function visitorHash(db, ip, ua) {
   return sha256(`${getValue(db, 'salt')}|${ip}|${ua}`).slice(0, 20);
 }
 
-export function recordClick(db, { siteId, userId, visitor, referrer, device, bot, ts = Date.now() }) {
+export function recordClick(db, { siteId, userId, visitor, referrer, tag = '', device, bot, ts = Date.now() }) {
   return Number(db.prepare(`
-    INSERT INTO clicks (site_id, user_id, ts, visitor, referrer, device, bot) VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(siteId, userId, ts, visitor, referrer, device, bot ? 1 : 0).lastInsertRowid);
+    INSERT INTO clicks (site_id, user_id, ts, visitor, referrer, tag, device, bot) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(siteId, userId, ts, visitor, referrer, tag, device, bot ? 1 : 0).lastInsertRowid);
 }
 
 export function pruneClicks(db, days) {
@@ -167,9 +168,9 @@ export function addSite(db, values) {
   const row = { category: '', commission: '', description: '', notes: '', subid_param: '', status: 'active', ...values };
   row.slug = freeSlug(db, row.slug || slugify(row.name));
   return Number(db.prepare(`
-    INSERT INTO sites (${SITE_FIELDS.join(', ')}, created_at, updated_at)
-    VALUES (${SITE_FIELDS.map(() => '?').join(', ')}, ?, ?)
-  `).run(...SITE_FIELDS.map((f) => row[f]), now, now).lastInsertRowid);
+    INSERT INTO sites (${SITE_FIELDS.join(', ')}, postback_key, created_at, updated_at)
+    VALUES (${SITE_FIELDS.map(() => '?').join(', ')}, ?, ?, ?)
+  `).run(...SITE_FIELDS.map((f) => row[f]), randomCode(24), now, now).lastInsertRowid);
 }
 
 export function updateSite(db, id, values) {
@@ -230,3 +231,179 @@ export const listUsers = (db, q = '') => db.prepare(`
   WHERE u.name LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\' OR u.code LIKE ? ESCAPE '\\'
   ORDER BY u.status = 'pending' DESC, u.name COLLATE NOCASE
 `).all(like(q), like(q), like(q));
+
+export function bulkSites(db, ids, action, category = '') {
+  const run = {
+    activate: "UPDATE sites SET status = 'active', updated_at = ? WHERE id = ?",
+    pause: "UPDATE sites SET status = 'paused', updated_at = ? WHERE id = ?",
+    category: 'UPDATE sites SET category = ?, updated_at = ? WHERE id = ?',
+    delete: 'DELETE FROM sites WHERE id = ?',
+  }[action];
+  if (!run) return false;
+  const statement = db.prepare(run);
+  const before = { category: [category, Date.now()], delete: [] }[action] ?? [Date.now()];
+  db.exec('BEGIN');
+  try {
+    for (const id of ids) statement.run(...before, id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  return true;
+}
+
+// ---------- overview ----------
+
+export function periodTotals(db, from, to) {
+  const clicks = db.prepare('SELECT COUNT(*) AS clicks, COUNT(DISTINCT visitor) AS visitors FROM clicks WHERE bot = 0 AND ts >= ? AND ts < ?').get(from, to);
+  const sales = db.prepare("SELECT COUNT(*) AS sales FROM sales WHERE status <> 'rejected' AND ts >= ? AND ts < ?").get(from, to);
+  return { ...clicks, ...sales };
+}
+
+export function dailyTotals(db, days) {
+  const labels = lastDays(days);
+  const rows = db.prepare(`
+    SELECT date(ts / 1000, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
+    FROM clicks WHERE bot = 0 AND ts >= ? GROUP BY day
+  `).all(startOfDaysAgo(days));
+  const byDay = new Map(rows.map((row) => [row.day, row.n]));
+  return { labels, counts: labels.map((day) => byDay.get(day) ?? 0) };
+}
+
+const RANKS = {
+  sites: ['s.name', 'c.site_id'],
+  members: ["COALESCE(u.name, 'Public page')", 'c.user_id'],
+  sources: ["CASE WHEN c.tag <> '' THEN c.tag WHEN c.referrer <> '' THEN c.referrer ELSE 'Direct' END", 'NULL'],
+};
+
+/** The top entries by clicks. `userId` limits it to one member. */
+export function rank(db, kind, days, { userId = null, limit = 6 } = {}) {
+  const [label, id] = RANKS[kind];
+  return db.prepare(`
+    SELECT ${label} AS label, ${id} AS id, COUNT(*) AS n ${CLICK_FROM}
+    WHERE c.bot = 0 AND c.ts >= ? ${userId ? 'AND c.user_id = ?' : ''}
+    GROUP BY ${kind === 'sources' ? 'label' : id} ORDER BY n DESC, label LIMIT ?
+  `).all(...[startOfDaysAgo(days), userId, limit].filter((v) => v !== null));
+}
+
+export function attention(db) {
+  const one = (sql, ...args) => db.prepare(sql).get(...args).n;
+  return {
+    members: one("SELECT COUNT(*) AS n FROM users WHERE status = 'pending'"),
+    sales: one("SELECT COUNT(*) AS n FROM sales WHERE status = 'pending'"),
+    unclicked: one(`SELECT COUNT(*) AS n FROM sites s WHERE status = 'active' AND created_at < ?
+      AND NOT EXISTS (SELECT 1 FROM clicks c WHERE c.site_id = s.id AND c.bot = 0)`, Date.now() - 7 * 86_400_000),
+  };
+}
+
+// ---------- sales ----------
+
+export const SALE_STATUSES = ['pending', 'approved', 'rejected'];
+
+function saleWhere({ siteId, member, days, status }) {
+  const where = ['1 = 1'];
+  const args = [];
+  if (siteId) { where.push('x.site_id = ?'); args.push(siteId); }
+  if (member === 'public') where.push('x.user_id IS NULL');
+  else if (member) { where.push('x.user_id = ?'); args.push(member); }
+  if (days) { where.push('x.ts >= ?'); args.push(startOfDaysAgo(days)); }
+  if (status) { where.push('x.status = ?'); args.push(status); }
+  return { sql: where.join(' AND '), args };
+}
+
+const SHARE = 'CAST(ROUND(x.amount * x.share / 100.0) AS INTEGER)';
+
+export function listSales(db, filter, limit = 200) {
+  const { sql, args } = saleWhere(filter);
+  return db.prepare(`
+    SELECT x.*, ${SHARE} AS member_amount, s.name AS site_name, u.name AS member_name
+    FROM sales x JOIN sites s ON s.id = x.site_id LEFT JOIN users u ON u.id = x.user_id
+    WHERE ${sql} ORDER BY x.ts DESC, x.id DESC LIMIT ?
+  `).all(...args, limit);
+}
+
+/** One row per status and currency. Amounts in different currencies are never added together. */
+export function sumSales(db, filter) {
+  const { sql, args } = saleWhere(filter);
+  return db.prepare(`
+    SELECT x.status, x.currency, COUNT(*) AS n, SUM(x.amount) AS amount, SUM(${SHARE}) AS member_amount
+    FROM sales x WHERE ${sql} GROUP BY x.status, x.currency ORDER BY x.currency
+  `).all(...args);
+}
+
+/** Checks a sale typed in by an admin. Returns { values, row, errors }. */
+export function readSale(db, body, own = null) {
+  const text = (key, max) => (body.get(key) ?? '').trim().slice(0, max);
+  const values = {
+    site_id: Number(body.get('site_id')) || '',
+    user_id: Number(body.get('user_id')) || '',
+    amount: text('amount', 20),
+    currency: text('currency', 3).toUpperCase(),
+    date: text('date', 10),
+    reference: text('reference', 100),
+    status: SALE_STATUSES.includes(body.get('status')) ? body.get('status') : 'pending',
+  };
+  const errors = {};
+  if (!db.prepare('SELECT 1 FROM sites WHERE id = ?').get(values.site_id)) errors.site_id = 'Pick the site that made the sale.';
+  if (values.user_id && !db.prepare('SELECT 1 FROM users WHERE id = ?').get(values.user_id)) errors.user_id = 'Pick a member from the list.';
+  const amount = parseAmount(values.amount);
+  if (amount === null) errors.amount = 'Enter the commission as a number, like 12.50.';
+  if (!/^[A-Z]{3}$/.test(values.currency)) errors.currency = 'Use a three-letter code, like EUR.';
+  const noon = new Date(`${values.date}T12:00:00`).getTime();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(values.date) || Number.isNaN(noon)) errors.date = 'Pick a date.';
+  else if (values.date > localDay(Date.now())) errors.date = 'The date cannot be in the future.';
+  if (values.reference && !errors.site_id
+    && db.prepare('SELECT 1 FROM sales WHERE site_id = ? AND reference = ? AND id <> ?').get(values.site_id, values.reference, own?.id ?? 0)) {
+    errors.reference = 'A sale with this order number is already recorded for this site.';
+  }
+  // An unchanged day keeps the exact time the sale came in.
+  const ts = own && localDay(own.ts) === values.date ? own.ts : Math.min(noon, Date.now());
+  return { values, errors, row: { ...values, user_id: values.user_id || null, amount, ts } };
+}
+
+export function addSale(db, sale) {
+  return Number(db.prepare(`
+    INSERT INTO sales (site_id, user_id, click_id, ts, amount, currency, reference, status, share, origin)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(sale.site_id, sale.user_id, sale.click_id ?? null, sale.ts, sale.amount, sale.currency, sale.reference, sale.status, sale.share, sale.origin).lastInsertRowid);
+}
+
+export function updateSale(db, id, sale) {
+  db.prepare('UPDATE sales SET site_id = ?, user_id = ?, ts = ?, amount = ?, currency = ?, reference = ?, status = ? WHERE id = ?')
+    .run(sale.site_id, sale.user_id, sale.ts, sale.amount, sale.currency, sale.reference, sale.status, id);
+}
+
+const NETWORK_STATUS = {
+  approved: 'approved', confirmed: 'approved', paid: 'approved', accepted: 'approved',
+  rejected: 'rejected', declined: 'rejected', cancelled: 'rejected', canceled: 'rejected', reversed: 'rejected', refunded: 'rejected',
+};
+
+/**
+ * Records a sale reported by an affiliate network. The network's order number makes repeats safe:
+ * a second report for the same order updates it. Returns an error text, or null when stored.
+ */
+export function recordPostback(db, site, params, { currency, share }) {
+  const reference = (params.get('id') ?? '').trim().slice(0, 100);
+  if (!reference) return 'Missing id: send the order or transaction number.';
+  const known = db.prepare('SELECT * FROM sales WHERE site_id = ? AND reference = ?').get(site.id, reference);
+
+  const amountText = (params.get('amount') ?? '').trim();
+  const amount = amountText ? parseAmount(amountText) : known?.amount ?? null;
+  if (amount === null) return 'Missing or invalid amount: send the commission, like 12.50.';
+  const code = ((params.get('currency') ?? '').trim() || known?.currency || currency).toUpperCase();
+  if (!/^[A-Z]{3}$/.test(code)) return 'Invalid currency: send a three-letter code, like EUR.';
+  const statusText = (params.get('status') ?? '').trim().toLowerCase();
+  const status = NETWORK_STATUS[statusText] ?? (statusText ? 'pending' : known?.status ?? 'pending');
+
+  if (known) {
+    db.prepare('UPDATE sales SET amount = ?, currency = ?, status = ? WHERE id = ?').run(amount, code, status, known.id);
+    return null;
+  }
+  const [, memberCode, clickId] = /^([a-z0-9]+)-(\d+)$/.exec((params.get('subid') ?? '').trim()) ?? [];
+  const click = clickId ? db.prepare('SELECT id, user_id FROM clicks WHERE id = ? AND site_id = ?').get(clickId, site.id) : null;
+  // The click may already be deleted, and then the member code still says who shared the link.
+  const userId = click ? click.user_id : memberCode ? db.prepare('SELECT id FROM users WHERE code = ?').get(memberCode)?.id ?? null : null;
+  addSale(db, { site_id: site.id, user_id: userId, click_id: click?.id, ts: Date.now(), amount, currency: code, reference, status, share, origin: 'postback' });
+  return null;
+}

@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { createApp } from '../src/app.js';
-import { addParam, csv, html, isBot, parseUrl, relativeTime } from '../src/util.js';
+import { openDb } from '../src/db.js';
+import { addParam, cleanTag, csv, html, isBot, parseAmount, parseUrl, relativeTime } from '../src/util.js';
 
 const BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0 Safari/537.36';
 let app;
@@ -124,14 +129,97 @@ test('joining waits for approval, then the member gets a personal link', async (
   assert.match(await (await member.get('/links')).text(), /clicked 1 time\./);
 });
 
+test('labels tell a member’s posts apart', async () => {
+  const ana = userRow('ana@example.com');
+  assert.ok((await (await member.get('/links?label=my%20story!')).text()).includes(`/go/shop/${ana.code}?s=my-story"`));
+  const res = await visitor.get(`/go/shop/${ana.code}?s=my-story`);
+  assert.ok(!res.headers.get('location').includes('my-story'), 'the label stays with us');
+  assert.equal(clicksOf(siteRow('Shop').id).at(-1).tag, 'my-story');
+  assert.match(await (await member.get('/links')).text(), /my-story/);
+});
+
+test('affiliate programs report sales through the postback address', async () => {
+  const site = siteRow('Shop');
+  const ana = userRow('ana@example.com');
+  const sales = () => app.db.prepare('SELECT * FROM sales ORDER BY id').all();
+  const report = (query, key = site.postback_key) => fetch(`${base}/postback/${key}?${new URLSearchParams(query)}`);
+  const click = clicksOf(site.id).at(-1);
+  assert.equal(click.user_id, ana.id);
+
+  assert.equal((await report({ id: 'A1', amount: '12.50' }, 'a'.repeat(24))).status, 404);
+  assert.equal((await report({ amount: '12.50' })).status, 400);
+  assert.equal((await report({ id: 'A1' })).status, 400);
+  assert.equal((await report({ id: 'A1', amount: '-5' })).status, 400);
+  assert.equal((await report({ id: 'A1', amount: '5', currency: 'EURO' })).status, 400);
+  assert.equal((await fetch(`${base}/postback/${site.postback_key}?id=A1&amount=5`, { method: 'HEAD' })).status, 405);
+  assert.equal(sales().length, 0);
+
+  assert.equal((await report({ id: 'A1', amount: '12.50', currency: 'usd', subid: `${ana.code}-${click.id}` })).status, 200);
+  assert.deepEqual([sales()[0].user_id, sales()[0].click_id, sales()[0].amount, sales()[0].currency, sales()[0].status], [ana.id, click.id, 1250, 'USD', 'pending']);
+
+  await report({ id: 'A1', status: 'Approved' });
+  assert.deepEqual([sales().length, sales()[0].amount, sales()[0].status], [1, 1250, 'approved'], 'a repeat updates the same sale');
+  await report({ id: 'A1', status: 'reversed', amount: '0' });
+  assert.deepEqual([sales()[0].amount, sales()[0].status], [0, 'rejected']);
+
+  // A click ID from another site must not credit that click, but the member code still counts.
+  const other = app.db.prepare('SELECT * FROM clicks WHERE site_id <> ? LIMIT 1').get(site.id);
+  await report({ id: 'A2', amount: '1', subid: `${ana.code}-${other.id}` });
+  assert.deepEqual([sales()[1].click_id, sales()[1].user_id, sales()[1].currency], [null, ana.id, 'EUR']);
+
+  const form = await fetch(`${base}/postback/${site.postback_key}`, { method: 'POST', body: new URLSearchParams({ id: 'A3', amount: '3,40', status: 'paid' }) });
+  assert.equal(form.status, 200);
+  assert.deepEqual([sales()[2].amount, sales()[2].status, sales()[2].user_id], [340, 'approved', null]);
+
+  await admin.post(`/admin/sites/${site.id}/postback`);
+  assert.equal((await report({ id: 'A4', amount: '1' })).status, 404, 'the old address stops working');
+});
+
+test('admins add, change and delete sales by hand', async () => {
+  const site = siteRow('Shop');
+  const ana = userRow('ana@example.com');
+  const sale = { site_id: site.id, user_id: ana.id, amount: '1,234.50', currency: 'eur', date: '2026-01-15', reference: 'H1', status: 'approved' };
+  const find = () => app.db.prepare("SELECT * FROM sales WHERE reference = 'H1'").get();
+  for (const bad of [{ amount: 'ten' }, { date: '2999-01-01' }, { date: '' }, { site_id: '' }, { user_id: '9999' }, { currency: 'E' }, { reference: 'A2' }]) {
+    assert.equal((await admin.post('/admin/sales', { ...sale, ...bad })).status, 422, JSON.stringify(bad));
+  }
+  assert.equal((await admin.post('/admin/sales', sale)).status, 303);
+  assert.equal(find().amount, 123450);
+  assert.match(await (await admin.get('/admin/sales?days=0')).text(), /€1,234\.50/);
+  assert.doesNotMatch(await (await member.get('/links')).text(), /1,234/, 'no amounts while the member share is 0');
+
+  await admin.post(`/admin/sales/${find().id}`, { ...sale, amount: '10' });
+  assert.equal(find().amount, 1000);
+  const back = async (referer) => (await admin.post(`/admin/sales/${find().id}/status`, { status: 'rejected' }, { Referer: referer })).headers.get('location');
+  assert.equal(await back(`${base}/admin/sales?status=pending&ok=x`), '/admin/sales?status=pending&ok=saved', 'filters survive');
+  assert.equal(await back('https://evil.example.com/x?a=1'), '/admin/sales?ok=saved');
+  assert.equal(find().status, 'rejected');
+  assert.match(await (await admin.get('/admin/sales.csv?days=0')).text(), /H1,10\.00,EUR/);
+  await admin.post(`/admin/sales/${find().id}/delete`);
+  assert.equal(find(), undefined);
+});
+
+test('members see their share, fixed when the sale was made', async () => {
+  const settings = { site_name: 'Linkdesk', tagline: 'T', disclosure: 'Ads.', public_page: 'on', registration: 'approval', retention_days: '365', currency: 'EUR' };
+  assert.equal((await admin.post('/admin/settings', { ...settings, member_share: '101' })).status, 422);
+  await admin.post('/admin/settings', { ...settings, member_share: '40' });
+  await admin.post('/admin/sales', { site_id: siteRow('Shop').id, user_id: userRow('ana@example.com').id, amount: '99.99', currency: 'EUR', date: '2026-02-01', status: 'approved' });
+  await admin.post('/admin/settings', { ...settings, member_share: '10' });
+  const page = await (await member.get('/links')).text();
+  assert.match(page, /€40\.00/);
+  assert.doesNotMatch(page, /99\.99/, 'the full commission stays private');
+});
+
 test('members cannot reach or change anything in the admin area', async () => {
   const { id } = siteRow('Shop');
-  for (const path of ['/admin/sites', `/admin/sites/${id}`, '/admin/clicks', '/admin/clicks.csv', '/admin/members', '/admin/settings', '/admin/pulse']) {
+  for (const path of ['/admin/sites', `/admin/sites/${id}`, '/admin/clicks', '/admin/clicks.csv', '/admin/members', '/admin/settings', '/admin/pulse', '/admin/overview', '/admin/sales', '/admin/sales.csv', '/admin/sites.csv']) {
     assert.equal((await member.get(path)).status, 403, path);
     assert.equal((await visitor.get(path)).headers.get('location'), '/login', path);
   }
   assert.equal((await member.post(`/admin/sites/${id}/delete`)).status, 403);
   assert.equal((await member.post(`/admin/members/${userRow('ana@example.com').id}`, { action: 'promote' })).status, 403);
+  assert.equal((await member.post('/admin/sites/bulk', { id, action: 'delete' })).status, 403);
+  assert.equal((await member.post('/admin/backup')).status, 403);
   assert.ok(siteRow('Shop'));
   assert.equal(userRow('ana@example.com').role, 'member');
 });
@@ -184,7 +272,7 @@ test('names are escaped everywhere they appear', async () => {
 });
 
 test('settings change the public page, joining and click history', async () => {
-  const save = (data) => admin.post('/admin/settings', { site_name: 'My Picks', tagline: 'Good things', disclosure: 'Ads.', public_page: 'on', registration: 'closed', retention_days: '30', ...data });
+  const save = (data) => admin.post('/admin/settings', { site_name: 'My Picks', tagline: 'Good things', disclosure: 'Ads.', public_page: 'on', registration: 'closed', retention_days: '30', currency: 'EUR', member_share: '0', ...data });
   app.db.prepare('UPDATE clicks SET ts = ? WHERE id = 1').run(Date.now() - 40 * 86_400_000);
   assert.equal((await save({ disclosure: '' })).status, 422);
   assert.ok(app.db.prepare('SELECT 1 FROM clicks WHERE id = 1').get());
@@ -211,6 +299,17 @@ test('suspending a member logs them out and stops their links', async () => {
   assert.equal(userRow('boss@example.com').status, 'active', 'admins cannot lock themselves out');
 });
 
+test('deleting a member keeps their clicks without a name', async () => {
+  const ana = userRow('ana@example.com');
+  const count = () => app.db.prepare('SELECT COUNT(*) AS n FROM clicks').get().n;
+  const before = count();
+  await admin.post(`/admin/members/${ana.id}`, { action: 'delete' });
+  assert.equal(userRow('ana@example.com'), undefined);
+  assert.equal(count(), before);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM clicks WHERE user_id = ?').get(ana.id).n, 0);
+  assert.equal((await admin.get('/admin/sales?days=0')).status, 200);
+});
+
 test('repeated wrong passwords are blocked', async () => {
   const guess = () => new Client().post('/login', { email: 'boss@example.com', password: 'wrong-password' });
   for (let i = 0; i < 8; i += 1) assert.equal((await guess()).status, 401);
@@ -233,7 +332,67 @@ test('deleting a site removes its clicks', async () => {
   assert.equal((await visitor.get('/go/flood')).status, 404);
 });
 
+test('several sites change at once', async () => {
+  const ids = ['Two', 'four.example.com'].map((name) => siteRow(name).id);
+  const bulk = async (action, extra = {}) => {
+    const body = new URLSearchParams({ csrf: await admin.csrf(), action, ...extra });
+    ids.forEach((id) => body.append('id', id));
+    return fetch(`${base}/admin/sites/bulk`, { method: 'POST', body, redirect: 'manual', headers: { Cookie: admin.cookie } });
+  };
+  await bulk('pause');
+  assert.deepEqual([siteRow('Two').status, siteRow('four.example.com').status, siteRow('Shop').status], ['paused', 'paused', 'active']);
+  await bulk('category', { category: 'Home' });
+  assert.equal(siteRow('Two').category, 'Home');
+  assert.equal((await bulk('explode')).status, 400);
+  await bulk('delete');
+  assert.equal(siteRow('Two'), undefined);
+  assert.ok(siteRow('Shop'));
+});
+
+test('overview, long lists and downloads work', async () => {
+  assert.match(await (await admin.get('/admin/overview', { 'X-Forwarded-For': '1.2.3.4' })).text(), /TRUST_PROXY=1/);
+  for (const days of [7, 30, 90, 'x']) assert.equal((await admin.get(`/admin/overview?days=${days}`)).status, 200);
+  await admin.post('/admin/sites/import', { lines: Array.from({ length: 60 }, (_, i) => `Bulk ${String(i).padStart(2, '0')} | https://bulk${i}.example.com`).join('\n') });
+  const rows = async (page) => ((await (await admin.get(`/admin/sites?q=Bulk&sort=name&page=${page}`)).text()).match(/data-site="/g) ?? []).length;
+  assert.deepEqual([await rows(1), await rows(2), await rows(99)], [50, 10, 10]);
+  assert.equal((await (await admin.get('/admin/sites.csv?q=Bulk')).text()).trim().split('\r\n').length, 61);
+
+  const backup = Buffer.from(await (await admin.post('/admin/backup')).arrayBuffer());
+  const dir = mkdtempSync(join(tmpdir(), 'linkdesk-test-'));
+  writeFileSync(join(dir, 'b.db'), backup);
+  const copy = new DatabaseSync(join(dir, 'b.db'));
+  assert.equal(copy.prepare('SELECT COUNT(*) AS n FROM sites').get().n, app.db.prepare('SELECT COUNT(*) AS n FROM sites').get().n);
+  copy.close();
+  rmSync(dir, { recursive: true });
+});
+
+test('a database from the first version is upgraded without losing anything', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'linkdesk-test-'));
+  const path = join(dir, 'old.db');
+  const old = new DatabaseSync(path);
+  old.exec(`
+    CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL, code TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+    CREATE TABLE sites (id INTEGER PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, url TEXT NOT NULL, category TEXT NOT NULL DEFAULT '', commission TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', subid_param TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, site_id INTEGER NOT NULL, user_id INTEGER, ts INTEGER NOT NULL, visitor TEXT NOT NULL, referrer TEXT NOT NULL DEFAULT '', device TEXT NOT NULL DEFAULT '', bot INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO sites (name, slug, url, created_at, updated_at) VALUES ('A', 'a', 'https://a.example.com/', 1, 1), ('B', 'b', 'https://b.example.com/', 1, 1);
+    INSERT INTO clicks (site_id, ts, visitor) VALUES (1, 1, 'v');
+  `);
+  old.close();
+  for (let start = 0; start < 2; start += 1) {
+    const db = openDb(path);
+    const keys = db.prepare('SELECT postback_key FROM sites').all().map((row) => row.postback_key);
+    assert.equal(new Set(keys).size, 2);
+    assert.ok(keys.every((key) => key.length === 24));
+    assert.equal(db.prepare('SELECT tag FROM clicks').get().tag, '');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sales').get().n, 0);
+    db.close();
+  }
+  rmSync(dir, { recursive: true });
+});
+
 test('helpers', () => {
+  assert.deepEqual(['12.5', '12,50', '1,234.50', '1.234,50', '1,234', '7', '0', '', '-1', 'x', '1e5'].map(parseAmount), [1250, 1250, 123450, 123450, 123400, 700, 0, null, null, null, null]);
+  assert.equal(cleanTag('  my story?&<b> '), 'my-storyb');
   assert.equal(String(html`<i title="${'"<&'}">${[html`<b>x</b>`, '<']}</i>`), '<i title="&quot;&lt;&amp;"><b>x</b>&lt;</i>');
   assert.equal(addParam('https://a.example.com', 's', 'a b'), 'https://a.example.com?s=a%20b');
   assert.equal(parseUrl('example.com:8080/x'), 'https://example.com:8080/x');

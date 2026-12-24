@@ -1,20 +1,24 @@
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { readFileSync, readdirSync } from 'node:fs';
+import { createReadStream, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import {
   Limiter, MIN_PASSWORD, checkPassword, createSession, endSession, endUserSessions,
   hashPassword, readSession, safeEqual,
 } from './auth.js';
 import { DEFAULT_SETTINGS, getSettings, openDb, setValue } from './db.js';
 import * as store from './store.js';
-import { addParam, csv, deviceOf, exactTime, isBot, randomCode } from './util.js';
+import { addParam, cleanTag, csv, deviceOf, exactTime, isBot, localDay, parseAmount, randomCode, startOfDaysAgo } from './util.js';
 import * as views from './views.js';
 
 const PUBLIC_DIR = join(import.meta.dirname, '..', 'public');
 const TYPES = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' };
 const MAX_BODY = 512 * 1024;
 const PAGE_SIZE = 100;
+const SITES_PER_PAGE = 50;
+const CSV_BATCH = 5000;
 const HOUR = 60 * 60 * 1000;
 
 const SECURITY_HEADERS = {
@@ -102,6 +106,17 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     send(ctx, status, content.toString(), { 'Content-Type': 'text/html; charset=utf-8' });
   const redirect = (ctx, location, headers = {}) => send(ctx, 303, '', { Location: location, ...headers });
 
+  /** Goes back to the list an action was started from, with its search and filters as they were. */
+  function backTo(ctx, path, done) {
+    let query = new URLSearchParams();
+    try {
+      const from = new URL(ctx.req.headers.referer);
+      if (from.pathname === path) query = from.searchParams;
+    } catch { /* no usable Referer: open the plain list */ }
+    query.set('ok', done);
+    return redirect(ctx, `${path}?${query}`);
+  }
+
   function cookie(ctx, value, maxAge) {
     const secure = ctx.base.startsWith('https://') ? '; Secure' : '';
     return { 'Set-Cookie': `sid=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}` };
@@ -161,6 +176,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
         userId: member?.id ?? null,
         visitor,
         referrer: referrerHost(req.headers.referer),
+        tag: cleanTag(ctx.query.get('s')),
         device: deviceOf(ua),
         bot: isBot(ua),
       });
@@ -172,10 +188,78 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
   }
 
   function referrerHost(value) {
-    try { return new URL(value).hostname.slice(0, 200); } catch { return ''; }
+    try { return new URL(value).hostname.replace(/^www\./, '').slice(0, 200); } catch { return ''; }
+  }
+
+  // ---------- downloads ----------
+
+  const csvHeaders = (name) => ({
+    ...SECURITY_HEADERS, 'Cache-Control': 'no-store', 'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': `attachment; filename="${name}-${localDay(Date.now())}.csv"`,
+  });
+  const sendCsv = (ctx, name, rows) => send(ctx, 200, `\uFEFF${csv(rows)}`, csvHeaders(name));
+
+  /** Reads clicks in batches, so a long history neither fills the memory nor blocks other visitors. */
+  async function* clickRows(filter) {
+    yield `\uFEFF${csv([['Click ID', 'Time', 'Site', 'Member', 'Came from', 'Label', 'Device', 'Visitor', 'Bot']])}`;
+    let beforeId = 0;
+    for (;;) {
+      const batch = store.listClicks(db, { ...filter, beforeId }, CSV_BATCH);
+      if (batch.length) {
+        yield csv(batch.map((c) => [c.id, exactTime(c.ts), c.site_name, c.member_name ?? 'Public page', c.referrer || 'Direct', c.tag, c.device, c.visitor, c.bot ? 'yes' : 'no']));
+      }
+      if (batch.length < CSV_BATCH) return;
+      beforeId = batch.at(-1).id;
+      await new Promise(setImmediate);
+    }
+  }
+
+  async function sendBackup(ctx) {
+    const dir = mkdtempSync(join(tmpdir(), 'linkdesk-'));
+    const file = join(dir, 'backup.db');
+    try {
+      db.prepare('VACUUM INTO ?').run(file);
+      ctx.res.writeHead(200, {
+        ...SECURITY_HEADERS, 'Cache-Control': 'no-store', 'Content-Type': 'application/vnd.sqlite3',
+        'Content-Disposition': `attachment; filename="linkdesk-${localDay(Date.now())}.db"`,
+      });
+      await pipeline(createReadStream(file), ctx.res);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   // ---------- pages ----------
+
+  /** Splits a list into pages and keeps the requested page within range. */
+  function paginate(ctx, total, size) {
+    const pages = Math.max(1, Math.ceil(total / size));
+    const current = Math.min(pages, Math.max(1, Math.floor(Number(ctx.query.get('page'))) || 1));
+    return { pages, current, offset: (current - 1) * size };
+  }
+
+  const saleFilter = (query) => ({
+    ...filterOf(query),
+    status: store.SALE_STATUSES.includes(query.get('status')) ? query.get('status') : '',
+  });
+
+  const siteNames = () => db.prepare('SELECT id, name FROM sites ORDER BY name COLLATE NOCASE').all();
+  const memberNames = () => db.prepare('SELECT id, name FROM users ORDER BY name COLLATE NOCASE').all();
+
+  function salePage(ctx, sale, { values, errors = {} } = {}, status = 200) {
+    return page(ctx, views.adminSale(ctx, {
+      sale, errors, sites: siteNames(), members: memberNames(),
+      values: values ?? (sale
+        ? { ...sale, amount: (sale.amount / 100).toFixed(2), date: localDay(sale.ts) }
+        : { site_id: Number(ctx.query.get('site')) || '', currency: ctx.settings.currency, date: localDay(Date.now()), status: 'approved' }),
+    }), status);
+  }
+
+  function findSale(id) {
+    const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(id);
+    if (!sale) throw new HttpError(404, 'Sale not found', 'It may have been deleted.');
+    return sale;
+  }
 
   const filterOf = (query) => {
     const member = query.get('member') ?? '';
@@ -210,6 +294,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       labels: daily.labels,
       counts: daily.get(site.id),
       recent: store.listClicks(db, filter, 10),
+      sales: store.sumSales(db, filter),
     }), status);
   }
 
@@ -230,6 +315,17 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       return page(ctx, views.publicPage(ctx, { sites: store.publicSites(db, q), q }));
     }],
     ['GET', /^\/go\/([a-z0-9-]+)(?:\/([a-z0-9]+))?$/, null, go],
+    [['GET', 'POST'], /^\/postback\/([a-z0-9]{24})$/, null, (ctx, key) => {
+      const reply = (status, text) => send(ctx, status, text, { 'Content-Type': 'text/plain; charset=utf-8' });
+      if (ctx.req.method === 'HEAD') return reply(405, '');
+      const site = db.prepare('SELECT id FROM sites WHERE postback_key = ?').get(key);
+      if (!site) return reply(404, 'Unknown postback address.');
+      const params = new URLSearchParams([...(ctx.body ?? []), ...ctx.query]);
+      const error = store.recordPostback(db, site, params, { currency: ctx.settings.currency, share: Number(ctx.settings.member_share) });
+      return error ? reply(400, error) : reply(200, 'OK');
+    }],
+    ['GET', /^\/robots\.txt$/, null, (ctx) =>
+      send(ctx, 200, 'User-agent: *\nDisallow: /go/\nDisallow: /admin/\nDisallow: /postback/\n', { 'Content-Type': 'text/plain; charset=utf-8' })],
     ['GET', /^\/healthz$/, null, (ctx) => send(ctx, 200, 'ok', { 'Content-Type': 'text/plain' })],
 
     // ----- accounts -----
@@ -314,20 +410,48 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       const q = filter.q.toLowerCase();
       const sites = store.listSites(db, { ...filter, q: '' })
         .filter((s) => !q || [s.name, s.category, s.description, s.commission].some((t) => t.toLowerCase().includes(q)));
+      const pager = paginate(ctx, sites.length, SITES_PER_PAGE);
+      const mine = { member: ctx.user.id };
       return page(ctx, views.memberLinks(ctx, {
-        sites, filter, categories: store.categories(db),
+        sites: sites.slice(pager.offset, pager.offset + SITES_PER_PAGE), pager,
+        label: cleanTag(ctx.query.get('label')),
+        sources: store.rank(db, 'sources', 30, { userId: ctx.user.id }),
+        sales: store.sumSales(db, mine),
+        latestSales: store.listSales(db, mine, 10),
+        filter, categories: store.categories(db),
         daily: store.dailyBySite(db, 14, { userId: ctx.user.id }),
         totals: store.countClicks(db, { member: ctx.user.id }),
       }));
     }],
 
     // ----- admin: sites -----
-    ['GET', /^\/admin$/, 'admin', (ctx) => redirect(ctx, '/admin/sites')],
+    ['GET', /^\/admin$/, 'admin', (ctx) => redirect(ctx, '/admin/overview')],
+    ['GET', /^\/admin\/overview$/, 'admin', (ctx) => {
+      const days = [7, 30, 90].includes(Number(ctx.query.get('days'))) ? Number(ctx.query.get('days')) : 30;
+      const from = startOfDaysAgo(days);
+      const now = Date.now();
+      return page(ctx, views.adminOverview(ctx, {
+        days,
+        totals: store.periodTotals(db, from, now + 1),
+        before: store.periodTotals(db, startOfDaysAgo(days * 2), from),
+        daily: store.dailyTotals(db, days),
+        sales: store.sumSales(db, { days }),
+        attention: store.attention(db),
+        proxyIgnored: !trustProxy && Boolean(ctx.req.headers['x-forwarded-for']),
+        sites: store.rank(db, 'sites', days),
+        members: store.rank(db, 'members', days),
+        sources: store.rank(db, 'sources', days),
+      }));
+    }],
     ['GET', /^\/admin\/sites$/, 'admin', (ctx) => {
       const filter = sitesQuery(ctx.query);
+      const sites = store.listSites(db, filter);
+      const pager = paginate(ctx, sites.length, SITES_PER_PAGE);
       return page(ctx, views.adminSites(ctx, {
-        filter,
-        sites: store.listSites(db, filter),
+        filter, pager,
+        sites: sites.slice(pager.offset, pager.offset + SITES_PER_PAGE),
+        found: sites.length,
+        clicked: sites.filter((site) => site.total > 0).length,
         siteCount: db.prepare('SELECT COUNT(*) AS n FROM sites').get().n,
         categories: store.categories(db),
         daily: store.dailyBySite(db, 14),
@@ -343,6 +467,18 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       }
       store.addSite(db, values);
       return redirect(ctx, ctx.body.get('again') ? '/admin/sites/new?ok=added' : '/admin/sites?sort=newest&ok=added');
+    }],
+    ['GET', /^\/admin\/sites\.csv$/, 'admin', (ctx) => sendCsv(ctx, 'sites', [
+      ['Name', 'Link', 'Category', 'Commission', 'Status', 'Tracked link', 'Clicks', 'Visitors', 'Last clicked'],
+      ...store.listSites(db, sitesQuery(ctx.query)).map((s) => [s.name, s.url, s.category, s.commission, s.status,
+        `${ctx.base}/go/${s.slug}`, s.total, s.visitors, s.last ? exactTime(s.last) : 'Never']),
+    ])],
+    ['POST', /^\/admin\/sites\/bulk$/, 'admin', (ctx) => {
+      const ids = ctx.body.getAll('id').map(Number).filter(Number.isInteger);
+      const category = (ctx.body.get('category') ?? '').trim().slice(0, 60);
+      if (!ids.length) return backTo(ctx, '/admin/sites', 'none');
+      if (!store.bulkSites(db, ids, ctx.body.get('action'), category)) throw new HttpError(400, 'Unknown action', 'Go back and try again.');
+      return backTo(ctx, '/admin/sites', 'bulk');
     }],
     ['GET', /^\/admin\/sites\/import$/, 'admin', (ctx) => page(ctx, views.adminImport(ctx, {}))],
     ['POST', /^\/admin\/sites\/import$/, 'admin', (ctx) => {
@@ -363,11 +499,55 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       const status = ctx.body.get('status') === 'paused' ? 'paused' : 'active';
       db.prepare('UPDATE sites SET status = ?, updated_at = ? WHERE id = ?').run(status, Date.now(), site.id);
       if (ctx.req.headers.accept === 'application/json') return send(ctx, 200, JSON.stringify({ status }), { 'Content-Type': 'application/json' });
-      return redirect(ctx, '/admin/sites?ok=saved');
+      return backTo(ctx, '/admin/sites', 'saved');
     }],
     ['POST', /^\/admin\/sites\/(\d+)\/delete$/, 'admin', (ctx, id) => {
       db.prepare('DELETE FROM sites WHERE id = ?').run(findSite(id).id);
       return redirect(ctx, '/admin/sites?ok=deleted');
+    }],
+
+    ['POST', /^\/admin\/sites\/(\d+)\/postback$/, 'admin', (ctx, id) => {
+      db.prepare('UPDATE sites SET postback_key = ? WHERE id = ?').run(randomCode(24), findSite(id).id);
+      return redirect(ctx, `/admin/sites/${id}?ok=postback`);
+    }],
+
+    // ----- admin: sales -----
+    ['GET', /^\/admin\/sales$/, 'admin', (ctx) => {
+      const filter = saleFilter(ctx.query);
+      return page(ctx, views.adminSales(ctx, {
+        filter, sales: store.listSales(db, filter), sums: store.sumSales(db, filter), sites: siteNames(), members: memberNames(),
+      }));
+    }],
+    ['GET', /^\/admin\/sales\.csv$/, 'admin', (ctx) => sendCsv(ctx, 'sales', [
+      ['Date', 'Site', 'Member', 'Order number', 'Commission', 'Currency', 'Member share %', 'Member amount', 'Status', 'Added', 'Click ID'],
+      ...store.listSales(db, saleFilter(ctx.query), -1).map((x) => [exactTime(x.ts), x.site_name, x.member_name ?? '', x.reference,
+        (x.amount / 100).toFixed(2), x.currency, x.share, (x.member_amount / 100).toFixed(2), x.status,
+        x.origin === 'postback' ? 'automatically' : 'by hand', x.click_id]),
+    ])],
+    ['GET', /^\/admin\/sales\/new$/, 'admin', (ctx) => salePage(ctx, null)],
+    ['POST', /^\/admin\/sales$/, 'admin', (ctx) => {
+      const { values, errors, row } = store.readSale(db, ctx.body);
+      if (Object.keys(errors).length) return salePage(ctx, null, { values, errors }, 422);
+      store.addSale(db, { ...row, share: Number(ctx.settings.member_share), origin: 'manual' });
+      return redirect(ctx, '/admin/sales?ok=sale');
+    }],
+    ['GET', /^\/admin\/sales\/(\d+)$/, 'admin', (ctx, id) => salePage(ctx, findSale(id))],
+    ['POST', /^\/admin\/sales\/(\d+)$/, 'admin', (ctx, id) => {
+      const sale = findSale(id);
+      const { values, errors, row } = store.readSale(db, ctx.body, sale);
+      if (Object.keys(errors).length) return salePage(ctx, sale, { values, errors }, 422);
+      store.updateSale(db, sale.id, row);
+      return redirect(ctx, '/admin/sales?ok=saved');
+    }],
+    ['POST', /^\/admin\/sales\/(\d+)\/status$/, 'admin', (ctx, id) => {
+      const status = ctx.body.get('status');
+      if (!store.SALE_STATUSES.includes(status)) throw new HttpError(400, 'Unknown status', 'Go back and try again.');
+      db.prepare('UPDATE sales SET status = ? WHERE id = ?').run(status, findSale(id).id);
+      return backTo(ctx, '/admin/sales', 'saved');
+    }],
+    ['POST', /^\/admin\/sales\/(\d+)\/delete$/, 'admin', (ctx, id) => {
+      db.prepare('DELETE FROM sales WHERE id = ?').run(findSale(id).id);
+      return backTo(ctx, '/admin/sales', 'saledeleted');
     }],
 
     // ----- admin: clicks -----
@@ -380,25 +560,19 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     ['GET', /^\/admin\/clicks$/, 'admin', (ctx) => {
       const filter = filterOf(ctx.query);
       const totals = store.countClicks(db, filter);
-      const pages = Math.max(1, Math.ceil(totals.total / PAGE_SIZE));
-      const current = Math.min(pages, Math.max(1, Math.floor(Number(ctx.query.get('page'))) || 1));
+      const pager = paginate(ctx, totals.total, PAGE_SIZE);
       return page(ctx, views.adminClicks(ctx, {
-        filter, totals, pages, current,
-        clicks: store.listClicks(db, filter, PAGE_SIZE, (current - 1) * PAGE_SIZE),
-        sites: db.prepare('SELECT id, name FROM sites ORDER BY name COLLATE NOCASE').all(),
-        members: db.prepare('SELECT id, name FROM users ORDER BY name COLLATE NOCASE').all(),
+        filter, totals, pager,
+        clicks: store.listClicks(db, filter, PAGE_SIZE, pager.offset),
+        sites: siteNames(),
+        members: memberNames(),
         lastClick: store.lastClickId(db),
       }));
     }],
-    ['GET', /^\/admin\/clicks\.csv$/, 'admin', (ctx) => {
-      const rows = store.listClicks(db, filterOf(ctx.query), 1_000_000);
-      const body = csv([
-        ['Click ID', 'Time', 'Site', 'Member', 'Came from', 'Device', 'Visitor', 'Bot'],
-        ...rows.map((c) => [c.id, exactTime(c.ts), c.site_name, c.member_name ?? 'Public page', c.referrer || 'Direct', c.device, c.visitor, c.bot ? 'yes' : 'no']),
-      ]);
-      return send(ctx, 200, `\uFEFF${body}`, {
-        'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="clicks.csv"',
-      });
+    ['GET', /^\/admin\/clicks\.csv$/, 'admin', async (ctx) => {
+      ctx.res.writeHead(200, csvHeaders('clicks'));
+      if (ctx.req.method === 'HEAD') { ctx.res.end(); return; }
+      await pipeline(clickRows(filterOf(ctx.query)), ctx.res);
     }],
 
     // ----- admin: members -----
@@ -414,20 +588,24 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       const user = findUser(id);
       const action = ctx.body.get('action');
       // An admin cannot lock themselves out, so there is always at least one working admin.
-      if (user.id === ctx.user.id) return redirect(ctx, '/admin/members?ok=self');
+      if (user.id === ctx.user.id) return backTo(ctx, '/admin/members', 'self');
       if (action === 'password') {
         const password = ctx.body.get('password') ?? '';
         const error = passwordError(password).password;
         if (error) return membersPage(ctx, { rowError: { id: user.id, message: error } }, 422);
         db.prepare('UPDATE users SET password = ? WHERE id = ?').run(await hashPassword(password), user.id);
         endUserSessions(db, user.id);
-        return redirect(ctx, '/admin/members?ok=password');
+        return backTo(ctx, '/admin/members', 'password');
+      }
+      if (action === 'delete') {
+        db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
+        return backTo(ctx, '/admin/members', 'memberdeleted');
       }
       const change = { activate: ['status', 'active'], suspend: ['status', 'suspended'], promote: ['role', 'admin'], demote: ['role', 'member'] }[action];
       if (!change) throw new HttpError(400, 'Unknown action', 'Go back and try again.');
       db.prepare(`UPDATE users SET ${change[0]} = ? WHERE id = ?`).run(change[1], user.id);
       if (action === 'suspend') endUserSessions(db, user.id);
-      return redirect(ctx, '/admin/members?ok=saved');
+      return backTo(ctx, '/admin/members', 'saved');
     }],
 
     // ----- admin: settings -----
@@ -441,8 +619,14 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
         public_page: ctx.body.get('public_page') === 'on' ? 'on' : 'off',
         registration: ['open', 'approval', 'closed'].includes(ctx.body.get('registration')) ? ctx.body.get('registration') : DEFAULT_SETTINGS.registration,
         retention_days: text('retention_days', 5),
+        currency: text('currency', 3).toUpperCase(),
+        member_share: text('member_share', 5),
       };
+      const share = parseAmount(values.member_share || '0');
       const errors = {};
+      if (!/^[A-Z]{3}$/.test(values.currency)) errors.currency = 'Use a three-letter code, like EUR.';
+      if (share === null || share % 100 || share > 10_000) errors.member_share = 'Enter a whole number from 0 to 100.';
+      else values.member_share = String(share / 100);
       if (!values.site_name) errors.site_name = 'Give your site a name.';
       if (!values.disclosure) errors.disclosure = 'Keep a short notice. Most affiliate programs, and EU and US rules, require one.';
       if (!['30', '90', '365', '730', '0'].includes(values.retention_days)) errors.retention_days = 'Pick one of the options.';
@@ -451,6 +635,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       prune();
       return redirect(ctx, '/admin/settings?ok=saved');
     }],
+    ['POST', /^\/admin\/backup$/, 'admin', sendBackup],
   ];
 
   async function handle(req, res) {
@@ -472,7 +657,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     };
     try {
       const method = req.method === 'HEAD' ? 'GET' : req.method;
-      const route = routes.find(([m, pattern]) => m === method && pattern.test(pathname));
+      const route = routes.find(([methods, pattern]) => methods.includes(method) && pattern.test(pathname));
       if (!route) throw notFound();
       const [, pattern, guard, handler] = route;
       if (method === 'POST') {
@@ -487,8 +672,9 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       }
       await handler(ctx, ...pattern.exec(pathname).slice(1));
     } catch (error) {
+      const clientLeft = error.code === 'ERR_STREAM_PREMATURE_CLOSE' || error.code === 'ECONNRESET';
+      if (!(error instanceof HttpError) && !clientLeft) console.error(error);
       if (res.headersSent) { res.destroy(); return; }
-      if (!(error instanceof HttpError)) console.error(error);
       const known = error instanceof HttpError
         ? error
         : new HttpError(500, 'Something broke on our side', 'Try again. If it keeps happening, check the server log.');

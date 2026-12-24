@@ -7,6 +7,12 @@ const { server, setupPath } = createApp({
   trustProxy: process.env.TRUST_PROXY === '1',
 });
 
+server.on('error', (error) => {
+  if (error.code !== 'EADDRINUSE') throw error;
+  console.error(`Port ${port} is already in use. Pick another one, for example PORT=${port + 1}.`);
+  process.exit(1);
+});
+
 server.listen(port, () => {
   const base = (process.env.BASE_URL || `http://localhost:${port}`).replace(/\/+$/, '');
   console.log(`Linkdesk is running at ${base}`);

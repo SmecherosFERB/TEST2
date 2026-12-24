@@ -1,17 +1,18 @@
 import { MIN_PASSWORD } from './auth.js';
-import { domainOf, exactTime, html, relativeTime } from './util.js';
+import { domainOf, exactTime, formatMoney, html, localDay, relativeTime } from './util.js';
 
 const TOASTS = {
   welcome: 'Admin account created', added: 'Site added', imported: 'Sites added', saved: 'Changes saved',
   deleted: 'Site deleted', member: 'Member added', password: 'Password changed',
-  self: 'You cannot change your own access here',
+  self: 'You cannot change your own access here', bulk: 'Changes saved', none: 'No sites selected',
+  memberdeleted: 'Member deleted', sale: 'Sale added', saledeleted: 'Sale deleted', postback: 'New address created',
 };
 
 const number = (n) => n.toLocaleString('en-US');
 const plural = (n, one, many = `${one}s`) => `${number(n)} ${n === 1 ? one : many}`;
 const csrf = (ctx) => html`<input type="hidden" name="csrf" value="${ctx.user.csrf}">`;
 
-function layout(ctx, { title, body, wide = false, narrow = false, script = true }) {
+function layout(ctx, { title, body, head = '', wide = false, narrow = false }) {
   const { user, settings, pathname, assetVersion: v } = ctx;
   const link = (href, label, active = pathname.startsWith(href)) =>
     html`<a href="${href}" ${active ? html`aria-current="page"` : ''}>${label}</a>`;
@@ -25,7 +26,8 @@ function layout(ctx, { title, body, wide = false, narrow = false, script = true 
 <link rel="preload" href="/assets/fonts/latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/assets/styles.css?v=${v}">
 <link rel="icon" href="/assets/icon.svg?v=${v}" type="image/svg+xml">
-${script ? html`<script src="/assets/app.js?v=${v}" defer></script>` : ''}
+<script src="/assets/app.js?v=${v}" defer></script>
+${head || html`<meta name="robots" content="noindex">`}
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -33,7 +35,7 @@ ${script ? html`<script src="/assets/app.js?v=${v}" defer></script>` : ''}
   <a class="brand" href="${user ? (user.role === 'admin' ? '/admin/sites' : '/links') : '/'}">${settings.site_name}</a>
   ${user ? html`
   <nav aria-label="Main">
-    ${user.role === 'admin' ? [link('/admin/sites', 'Sites'), link('/admin/clicks', 'Clicks'), link('/admin/members', 'Members'), link('/admin/settings', 'Settings')] : ''}
+    ${user.role === 'admin' ? [link('/admin/overview', 'Overview'), link('/admin/sites', 'Sites'), link('/admin/clicks', 'Clicks'), link('/admin/sales', 'Sales'), link('/admin/members', 'Members'), link('/admin/settings', 'Settings')] : ''}
     ${link('/links', 'My links')}
   </nav>
   <div class="who">
@@ -104,6 +106,51 @@ const copyable = (url, label) => html`<div class="copy">
   <button type="button" data-copy="${url}">Copy</button>
 </div>`;
 
+const pageLinks = (ctx, { pages, current }, [back, next] = ['Previous', 'Next']) => {
+  if (pages < 2) return '';
+  const href = (n) => {
+    const query = new URLSearchParams(ctx.query);
+    query.delete('ok');
+    query.set('page', n);
+    return `${ctx.pathname}?${query}`;
+  };
+  return html`<nav class="pages" aria-label="Pages">
+    ${current > 1 ? html`<a class="button" href="${href(current - 1)}">${back}</a>` : ''}
+    <span>Page ${number(current)} of ${number(pages)}</span>
+    ${current < pages ? html`<a class="button" href="${href(current + 1)}">${next}</a>` : ''}</nav>`;
+};
+
+const chart = (labels, counts, width, height, label) => {
+  const max = Math.max(1, ...counts);
+  return html`<div class="chart">
+    <p class="scale">${plural(max, 'click')}</p>
+    ${bars(labels, counts, max, { width, height, gap: 3, label })}
+    <p class="axis"><span>${DAY(labels[0])}</span><span>Today</span></p>
+  </div>`;
+};
+
+/** A ranked list with a bar behind the numbers. */
+const ranking = (title, rows, link = () => '') => {
+  const max = Math.max(1, ...rows.map((row) => row.n));
+  return html`<section><h2>${title}</h2>
+    ${rows.length ? html`<ol class="rank">${rows.map((row) => html`<li>
+      <span class="name">${link(row) ? html`<a href="${link(row)}">${row.label}</a>` : row.label}</span><span class="n">${number(row.n)}</span>
+      <svg width="100%" height="4" aria-hidden="true"><rect width="${Math.max(1, (row.n / max) * 100).toFixed(1)}%" height="4" rx="2" class="bar"/></svg>
+    </li>`)}</ol>` : html`<p class="none">No clicks in this period.</p>`}</section>`;
+};
+
+const cameFrom = (click) => (click.tag
+  ? html`${click.tag}${click.referrer ? html`<span class="sub">${click.referrer}</span>` : ''}`
+  : click.referrer || 'Direct');
+
+const SALE = { pending: 'Pending', approved: 'Approved', rejected: 'Rejected' };
+
+/** Amounts for one status, for example "€120.00 and $15.00". */
+const amounts = (sums, status, key = 'amount') =>
+  sums.filter((row) => row.status === status).map((row) => formatMoney(row[key], row.currency)).join(' and ');
+const saleCount = (sums, ...statuses) =>
+  sums.filter((row) => statuses.includes(row.status)).reduce((total, row) => total + row.n, 0);
+
 const empty = (title, text, action = '') => html`<div class="empty"><h2>${title}</h2><p>${text}</p>${action}</div>`;
 
 // ---------- public ----------
@@ -112,6 +159,12 @@ export function publicPage(ctx, { sites, q }) {
   const groups = Map.groupBy(sites, (site) => site.category || 'Other');
   return layout(ctx, {
     title: ctx.settings.site_name,
+    head: html`<meta name="description" content="${ctx.settings.tagline}">
+<link rel="canonical" href="${ctx.base}/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="${ctx.base}/">
+<meta property="og:title" content="${ctx.settings.site_name}">
+<meta property="og:description" content="${ctx.settings.tagline}">`,
     body: html`
     <div class="intro">
       <h1>${ctx.settings.tagline || ctx.settings.site_name}</h1>
@@ -119,8 +172,9 @@ export function publicPage(ctx, { sites, q }) {
       <form class="search" role="search" data-live><input type="search" name="q" value="${q}" placeholder="Search sites" aria-label="Search sites"><button class="nojs">Search</button></form>
     </div>
     <div id="results">
-      ${sites.length ? [...groups].map(([category, list]) => html`
-      <section class="group">
+      ${groups.size > 2 ? html`<nav class="jump" aria-label="Categories">${[...groups.keys()].map((category, i) => html`<a href="#category-${i}">${category}</a>`)}</nav>` : ''}
+      ${sites.length ? [...groups].map(([category, list], i) => html`
+      <section class="group" id="category-${i}">
         <h2>${groups.size > 1 || category !== 'Other' ? category : 'All sites'}</h2>
         <ul class="directory">${list.map((site) => html`
           <li><a href="/go/${site.slug}" target="_blank" rel="sponsored nofollow noopener">
@@ -198,7 +252,23 @@ export const account = (ctx, { errors }) => layout(ctx, {
 
 // ---------- member ----------
 
-export function memberLinks(ctx, { sites, filter, categories, daily, totals }) {
+function memberSales(sums, latest) {
+  const shown = latest.some((sale) => sale.share > 0);
+  const lines = ['approved', 'pending'].map((status) => {
+    const n = saleCount(sums, status);
+    const money = shown && amounts(sums, status, 'member_amount');
+    return n ? `${plural(n, 'sale')} ${status}${money ? `, ${money} for you` : ''}` : '';
+  }).filter(Boolean);
+  return html`<section><h2>Your sales</h2>
+    ${lines.length ? html`<p class="lead">${lines.join('. ')}.</p>` : ''}
+    ${latest.length ? html`<table class="rows compact"><thead><tr><th>Date</th><th>Site</th>${shown ? html`<th class="num">For you</th>` : ''}<th>Status</th></tr></thead>
+      <tbody>${latest.map((sale) => html`<tr class="${sale.status === 'rejected' ? 'off' : ''}"><td class="main">${localDay(sale.ts)}</td><td data-label="Site">${sale.site_name}</td>
+        ${shown ? html`<td class="num" data-label="For you">${sale.share ? formatMoney(sale.member_amount, sale.currency) : ''}</td>` : ''}
+        <td data-label="Status">${SALE[sale.status]}</td></tr>`)}</tbody></table>`
+      : html`<p class="none">Sales from your links appear here once the admin or the affiliate program reports them.</p>`}</section>`;
+}
+
+export function memberLinks(ctx, { sites, pager, filter, label, categories, daily, totals, sources, sales, latestSales }) {
   const max = Math.max(1, ...sites.flatMap((s) => daily.get(s.id)));
   const filtered = filter.q || filter.category;
   return layout(ctx, {
@@ -209,27 +279,58 @@ export function memberLinks(ctx, { sites, filter, categories, daily, totals }) {
     <form class="filters" role="search" data-live>
       <input type="search" name="q" value="${filter.q}" placeholder="Search sites" aria-label="Search sites">
       ${select('category', 'Category', [['', 'All'], ...categories.map((c) => [c, c])], filter.category)}
+      <label class="pick"><span>Label your links</span><input name="label" value="${label}" maxlength="40" placeholder="instagram" autocomplete="off" spellcheck="false" title="Adds a label to every link below, so you can tell your posts apart"></label>
       <button class="nojs">Search</button>
     </form>
     <div id="results">${sites.length ? html`<table class="rows">
       <thead><tr><th>Site</th><th>Your link</th><th>Last 14 days</th><th class="num">Clicks</th><th>Last clicked</th></tr></thead>
       <tbody>${sites.map((site) => html`<tr>
         <td class="main"><strong>${site.name}</strong><span class="sub">${[site.category, site.commission].filter(Boolean).join(', ')}</span></td>
-        <td class="linkcell">${copyable(`${ctx.base}/go/${site.slug}/${ctx.user.code}`, `Your link for ${site.name}`)}</td>
+        <td class="linkcell">${copyable(`${ctx.base}/go/${site.slug}/${ctx.user.code}${label ? `?s=${label}` : ''}`, `Your link for ${site.name}`)}</td>
         <td data-label="Last 14 days">${bars(daily.labels, daily.get(site.id), max, { width: 126, height: 28, label: site.name })}</td>
         <td class="num" data-label="Clicks">${number(site.total)}</td>
         <td data-label="Last clicked">${lastClicked(site.last)}</td>
-      </tr>`)}</tbody></table>`
+      </tr>`)}</tbody></table>${pageLinks(ctx, pager)}`
       : filtered ? empty('Nothing matches', 'Try a shorter word or another category.')
-        : empty('No sites yet', 'Your links appear here as soon as the admin adds sites.')}</div>`,
+        : empty('No sites yet', 'Your links appear here as soon as the admin adds sites.')}</div>
+    ${totals.total || latestSales.length ? html`<div class="columns two">${ranking('Where your clicks came from, last 30 days', sources)}${memberSales(sales, latestSales)}</div>` : ''}`,
   });
 }
 
 // ---------- admin: sites ----------
 
-export function adminSites(ctx, { filter, sites, siteCount, categories, daily, lastClick }) {
+export function adminOverview(ctx, { days, totals, before, daily, sales, attention, proxyIgnored, sites, members, sources }) {
+  const earlier = (n) => `${n ? number(n) : 'None'} in the ${days} days before`;
+  const todo = [
+    proxyIgnored && html`<li>Linkdesk seems to run behind a proxy, so all visitors look like one and some clicks are not counted. Start it with <b>TRUST_PROXY=1</b> to fix this.</li>`,
+    attention.members && html`<li><a href="/admin/members">${plural(attention.members, 'member')}</a> waiting for approval</li>`,
+    attention.sales && html`<li><a href="/admin/sales?status=pending&days=0">${plural(attention.sales, 'sale')}</a> still pending</li>`,
+    attention.unclicked && html`<li><a href="/admin/sites?clicked=no&status=active">${plural(attention.unclicked, 'active site')}</a> never clicked in over a week</li>`,
+  ].filter(Boolean);
+  const period = `days=${days}`;
+  return layout(ctx, {
+    title: 'Overview', wide: true,
+    body: html`
+    <div class="head"><h1>Overview</h1>
+      <nav class="tabs" aria-label="Period">${[7, 30, 90].map((n) => html`<a href="/admin/overview?days=${n}" ${n === days ? html`aria-current="true"` : ''}>${n} days</a>`)}</nav></div>
+    ${todo.length ? html`<ul class="todo">${todo}</ul>` : ''}
+    <dl class="figures">
+      <div><dt>Clicks</dt><dd>${number(totals.clicks)}<span>${earlier(before.clicks)}</span></dd></div>
+      <div><dt>Visitors</dt><dd>${number(totals.visitors)}<span>${earlier(before.visitors)}</span></dd></div>
+      <div><dt>Sales</dt><dd>${number(totals.sales)}<span>${earlier(before.sales)}</span></dd></div>
+      <div><dt>Commission approved</dt><dd>${amounts(sales, 'approved') || formatMoney(0, ctx.settings.currency)}<span>${amounts(sales, 'pending') ? `${amounts(sales, 'pending')} pending` : 'Nothing pending'}</span></dd></div>
+    </dl>
+    ${chart(daily.labels, daily.counts, 1136, 180, 'All sites')}
+    <div class="columns">
+      ${ranking('Top sites', sites, (row) => `/admin/sites/${row.id}`)}
+      ${ranking('Shared by', members, (row) => `/admin/clicks?member=${row.id ?? 'public'}&${period}`)}
+      ${ranking('Came from', sources)}
+    </div>`,
+  });
+}
+
+export function adminSites(ctx, { filter, sites, found, clicked, pager, siteCount, categories, daily, lastClick }) {
   const max = Math.max(1, ...sites.flatMap((s) => daily.get(s.id)));
-  const clicked = sites.filter((s) => s.total > 0).length;
   const filtered = filter.q || filter.status || filter.category || filter.clicked;
   return layout(ctx, {
     title: 'Sites', wide: true,
@@ -249,10 +350,20 @@ export function adminSites(ctx, { filter, sites, siteCount, categories, daily, l
       <button class="nojs">Apply</button>
     </form>
     <div id="results" data-pulse="${lastClick}">
-      <p class="count">${filtered ? `${plural(sites.length, 'site')} of ${number(siteCount)}` : plural(siteCount, 'site')}, ${number(clicked)} clicked at least once</p>
-      ${sites.length ? html`<table class="rows">
-      <thead><tr><th>Site</th><th>Last clicked</th><th>Last 14 days</th><th class="num">Clicks</th><th class="num">Visitors</th><th>Status</th><th><span class="sr">Tracked link</span></th></tr></thead>
+      <p class="count">${filtered ? `${plural(found, 'site')} of ${number(siteCount)}` : plural(siteCount, 'site')}, ${number(clicked)} clicked at least once
+        ${found ? html`<a class="export" href="/admin/sites.csv?${new URLSearchParams([...ctx.query].filter(([key]) => !['page', 'ok'].includes(key)))}">Export CSV</a>` : ''}</p>
+      ${sites.length ? html`<form method="post" action="/admin/sites/bulk" id="bulk" class="bulk">${csrf(ctx)}
+        <strong data-selected>With selected</strong>
+        <button name="action" value="activate">Activate</button>
+        <button name="action" value="pause">Pause</button>
+        <button name="action" value="delete" data-confirm="Delete the selected sites and all their clicks and sales? This cannot be undone.">Delete</button>
+        <span class="move"><input name="category" list="bulk-categories" maxlength="60" placeholder="Category" aria-label="Category" autocomplete="off"><button name="action" value="category">Set category</button></span>
+        <datalist id="bulk-categories">${categories.map((c) => html`<option value="${c}">`)}</datalist>
+      </form>
+      <table class="rows selectable">
+      <thead><tr><th class="tick"><input type="checkbox" data-all aria-label="Select all sites on this page"></th><th>Site</th><th>Last clicked</th><th>Last 14 days</th><th class="num">Clicks</th><th class="num">Visitors</th><th>Status</th><th><span class="sr">Tracked link</span></th></tr></thead>
       <tbody>${sites.map((site) => html`<tr data-site="${site.id}">
+        <td class="tick"><input type="checkbox" name="id" value="${site.id}" form="bulk" aria-label="Select ${site.name}"></td>
         <td class="main"><a href="/admin/sites/${site.id}"><strong>${site.name}</strong></a><span class="sub">${[domainOf(site.url), site.category, site.commission].filter(Boolean).join(', ')}</span></td>
         <td data-label="Last clicked" data-last>${lastClicked(site.last)}</td>
         <td data-label="Last 14 days" data-bars>${bars(daily.labels, daily.get(site.id), max, { width: 126, height: 28, label: site.name })}</td>
@@ -261,8 +372,8 @@ export function adminSites(ctx, { filter, sites, siteCount, categories, daily, l
         <td data-label="Status"><form method="post" action="/admin/sites/${site.id}/status" data-toggle>${csrf(ctx)}
           <input type="hidden" name="status" value="${site.status === 'active' ? 'paused' : 'active'}">
           <button class="switch" role="switch" aria-checked="${site.status === 'active' ? 'true' : 'false'}" aria-label="${site.name} active"><i></i><span>${site.status === 'active' ? 'Active' : 'Paused'}</span></button></form></td>
-        <td class="end"><button type="button" data-copy="${ctx.base}/go/${site.slug}" aria-label="Copy tracked link for ${site.name}">Copy link</button></td>
-      </tr>`)}</tbody></table>` : empty('Nothing matches', 'Try a shorter word, or set the filters back to Any.')}
+        <td class="end"><button type="button" data-copy="${ctx.base}/go/${site.slug}" aria-label="Copy link for ${site.name}">Copy link</button></td>
+      </tr>`)}</tbody></table>${pageLinks(ctx, pager)}` : empty('Nothing matches', 'Try a shorter word, or set the filters back to Any.')}
     </div>`}`,
   });
 }
@@ -309,8 +420,21 @@ export const adminImport = (ctx, { added = 0, failed = [] }) => layout(ctx, {
     <button class="primary">Add sites</button></form>`,
 });
 
-export function adminSite(ctx, { site, values, errors, categories, totals, labels, counts, recent }) {
-  const max = Math.max(1, ...counts);
+const postbackHelp = (ctx, site) => html`<details class="postback"><summary>Record sales automatically</summary>
+  <p>If the affiliate program supports postbacks (also called server-to-server tracking), give it this address. Replace each part in brackets with the program’s own placeholder.</p>
+  ${copyable(`${ctx.base}/postback/${site.postback_key}?id={order}&amount={commission}&currency={currency}&status={status}&subid={subid}`, 'Postback address')}
+  <ul>
+    <li><b>id</b> and <b>amount</b> are required. Sending the same id again updates that sale.</li>
+    <li><b>status</b> can be approved, pending or rejected. Without it, sales wait as pending.</li>
+    <li><b>subid</b> says which member made the sale. ${site.subid_param
+      ? html`This site already sends it as “${site.subid_param}”.`
+      : html`It only works after you fill in “Sub-ID parameter” under Link options.`}</li>
+  </ul>
+  <p>Anyone with this address can add sales, so keep it private.</p>
+  <form method="post" action="/admin/sites/${site.id}/postback" data-confirm="Create a new address? The current one stops working right away.">${csrf(ctx)}<button>Create a new address</button></form>
+</details>`;
+
+export function adminSite(ctx, { site, values, errors, categories, totals, labels, counts, recent, sales }) {
   return layout(ctx, {
     title: site.name, wide: true,
     body: html`
@@ -324,20 +448,22 @@ export function adminSite(ctx, { site, values, errors, categories, totals, label
         <h2>Details</h2>
         <form method="post" action="/admin/sites/${site.id}" class="stack">${csrf(ctx)}${siteFields({ values, errors, categories })}
           <button class="primary">Save changes</button></form>
-        <form method="post" action="/admin/sites/${site.id}/delete" class="danger" data-confirm="Delete ${site.name} and its ${plural(totals.total, 'click')}? This cannot be undone.">${csrf(ctx)}
-          <button class="plain">Delete site and its clicks</button></form>
+        <form method="post" action="/admin/sites/${site.id}/delete" class="danger" data-confirm="Delete ${site.name} with its ${plural(totals.total, 'click')} and ${plural(saleCount(sales, 'approved', 'pending', 'rejected'), 'sale')}? This cannot be undone.">${csrf(ctx)}
+          <button class="plain">Delete site with its clicks and sales</button></form>
       </section>
       <section aria-label="Clicks">
         <h2>Clicks, last 30 days</h2>
-        <div class="chart">
-          <p class="scale">${plural(max, 'click')}</p>
-          ${bars(labels, counts, max, { width: 600, height: 140, gap: 3, label: site.name })}
-          <p class="axis"><span>${DAY(labels[0])}</span><span>Today</span></p>
-        </div>
+        ${chart(labels, counts, 600, 140, site.name)}
         <div class="head small"><h2>Latest clicks</h2>${recent.length ? html`<a href="/admin/clicks?site=${site.id}&days=0">See all</a>` : ''}</div>
         ${recent.length ? html`<table class="rows compact"><thead><tr><th>When</th><th>Shared by</th><th>Came from</th><th>Device</th></tr></thead>
-          <tbody>${recent.map((c) => html`<tr><td class="main">${when(c.ts)}</td><td data-label="Shared by">${c.member_name ?? 'Public page'}</td><td data-label="Came from">${c.referrer || 'Direct'}</td><td data-label="Device">${c.device}</td></tr>`)}</tbody></table>`
+          <tbody>${recent.map((c) => html`<tr><td class="main">${when(c.ts)}</td><td data-label="Shared by">${c.member_name ?? 'Public page'}</td><td data-label="Came from">${cameFrom(c)}</td><td data-label="Device">${c.device}</td></tr>`)}</tbody></table>`
           : html`<p>Share the tracked link above. Each click is listed here with its time and source.</p>`}
+        <div class="head small"><h2>Sales</h2><a href="/admin/sales/new?site=${site.id}">Add sale</a></div>
+        <p class="lead">${saleCount(sales, 'approved', 'pending')
+          ? html`<a href="/admin/sales?site=${site.id}&days=0">${plural(saleCount(sales, 'approved', 'pending'), 'sale')}</a>: ${[
+            amounts(sales, 'approved') && `${amounts(sales, 'approved')} approved`, amounts(sales, 'pending') && `${amounts(sales, 'pending')} pending`].filter(Boolean).join(', ')}.`
+          : 'No sales recorded for this site yet.'}</p>
+        ${postbackHelp(ctx, site)}
       </section>
     </div>`,
   });
@@ -345,11 +471,10 @@ export function adminSite(ctx, { site, values, errors, categories, totals, label
 
 // ---------- admin: clicks ----------
 
-export function adminClicks(ctx, { filter, totals, pages, current, clicks, sites, members, lastClick }) {
+export function adminClicks(ctx, { filter, totals, pager, clicks, sites, members, lastClick }) {
   const query = new URLSearchParams(ctx.query);
   query.delete('page');
   query.delete('ok');
-  const pageLink = (n) => { const next = new URLSearchParams(query); next.set('page', n); return `/admin/clicks?${next}`; };
   return layout(ctx, {
     title: 'Clicks', wide: true,
     body: html`
@@ -357,7 +482,7 @@ export function adminClicks(ctx, { filter, totals, pages, current, clicks, sites
     <form class="filters" data-live>
       ${select('site', 'Site', [['', 'All'], ...sites.map((s) => [s.id, s.name])], filter.siteId)}
       ${select('member', 'Shared by', [['', 'Anyone'], ['public', 'Public page'], ...members.map((m) => [m.id, m.name])], filter.member)}
-      ${select('days', 'Period', [[1, 'Today'], [7, 'Last 7 days'], [30, 'Last 30 days'], [0, 'All time']], filter.days)}
+      ${select('days', 'Period', PERIODS, filter.days)}
       <label class="check"><input type="checkbox" name="bots" value="1" ${filter.bots ? 'checked' : ''}> Show bots</label>
       <button class="nojs">Apply</button>
     </form>
@@ -368,14 +493,75 @@ export function adminClicks(ctx, { filter, totals, pages, current, clicks, sites
         <td class="main">${when(c.ts)}<span class="sub">${exactTime(c.ts)}</span></td>
         <td data-label="Site"><a href="/admin/sites/${c.site_id}">${c.site_name}</a></td>
         <td data-label="Shared by">${c.member_name ?? 'Public page'}</td>
-        <td data-label="Came from">${c.referrer || 'Direct'}</td>
+        <td data-label="Came from">${cameFrom(c)}</td>
         <td data-label="Device">${c.bot ? 'Bot' : c.device}</td></tr>`)}</tbody></table>
-      ${pages > 1 ? html`<nav class="pages" aria-label="Pages">
-        ${current > 1 ? html`<a class="button" href="${pageLink(current - 1)}">Newer</a>` : ''}
-        <span>Page ${current} of ${number(pages)}</span>
-        ${current < pages ? html`<a class="button" href="${pageLink(current + 1)}">Older</a>` : ''}</nav>` : ''}`
+      ${pageLinks(ctx, pager, ['Newer', 'Older'])}`
       : empty('No clicks here yet', 'Try a longer period or another site. New clicks appear within seconds.')}
     </div>`,
+  });
+}
+
+// ---------- admin: sales ----------
+
+const PERIODS = [[1, 'Today'], [7, 'Last 7 days'], [30, 'Last 30 days'], [0, 'All time']];
+
+export function adminSales(ctx, { filter, sales, sums, sites, members }) {
+  const query = new URLSearchParams(ctx.query);
+  query.delete('ok');
+  const quick = (sale, status, label) => html`<form method="post" action="/admin/sales/${sale.id}/status">${csrf(ctx)}<button name="status" value="${status}">${label}</button></form>`;
+  const summary = Object.keys(SALE).filter((status) => amounts(sums, status)).map((status) => `${amounts(sums, status)} ${status}`).join(', ');
+  const total = saleCount(sums, ...Object.keys(SALE));
+  return layout(ctx, {
+    title: 'Sales', wide: true,
+    body: html`
+    <div class="head"><h1>Sales</h1><div class="actions"><a class="button" href="/admin/sales.csv?${query}" id="export">Export CSV</a><a class="button primary" href="/admin/sales/new">Add sale</a></div></div>
+    <form class="filters" data-live>
+      ${select('site', 'Site', [['', 'All'], ...sites.map((s) => [s.id, s.name])], filter.siteId)}
+      ${select('member', 'Shared by', [['', 'Anyone'], ['public', 'Public page'], ...members.map((m) => [m.id, m.name])], filter.member)}
+      ${select('status', 'Status', [['', 'Any'], ...Object.entries(SALE)], filter.status)}
+      ${select('days', 'Period', PERIODS, filter.days)}
+      <button class="nojs">Apply</button>
+    </form>
+    <div id="results">
+      <p class="count">${plural(total, 'sale')}${summary ? `: ${summary}` : ''}</p>
+      ${sales.length ? html`<table class="rows compact"><thead><tr><th>Date</th><th>Site</th><th>Shared by</th><th>Order number</th><th class="num">Commission</th><th>Status</th><th><span class="sr">Actions</span></th></tr></thead>
+      <tbody>${sales.map((sale) => html`<tr class="${sale.status === 'rejected' ? 'off' : ''}">
+        <td class="main">${localDay(sale.ts)}<span class="sub">${sale.origin === 'postback' ? 'Automatic' : 'Added by hand'}</span></td>
+        <td data-label="Site"><a href="/admin/sites/${sale.site_id}">${sale.site_name}</a></td>
+        <td data-label="Shared by">${sale.member_name ?? 'Public page'}</td>
+        <td data-label="Order number" class="wrap">${sale.reference || 'None'}</td>
+        <td data-label="Commission" class="num">${formatMoney(sale.amount, sale.currency)}${sale.share && sale.user_id ? html`<span class="sub">${formatMoney(sale.member_amount, sale.currency)} for member</span>` : ''}</td>
+        <td data-label="Status">${SALE[sale.status]}</td>
+        <td class="end"><div class="actions">${sale.status === 'pending' ? [quick(sale, 'approved', 'Approve'), quick(sale, 'rejected', 'Reject')] : ''}<a class="button" href="/admin/sales/${sale.id}">Edit</a></div></td>
+      </tr>`)}</tbody></table>
+      ${sales.length < total ? html`<p class="none">Showing the latest ${number(sales.length)}. Export CSV to get all of them.</p>` : ''}`
+      : empty('No sales here yet', 'Add one by hand, or open a site and connect its affiliate program to record sales automatically.')}
+    </div>`,
+  });
+}
+
+export function adminSale(ctx, { sale, values, errors, sites, members }) {
+  const pickOne = (name, label, list) => html`<div class="field"><label for="${name}">${label}</label>
+    <select id="${name}" name="${name}" ${errors[name] ? html`aria-invalid="true" aria-describedby="${name}-error"` : ''}>${options(list, values[name])}</select>
+    ${errors[name] ? html`<p class="error" id="${name}-error">${errors[name]}</p>` : ''}</div>`;
+  return layout(ctx, {
+    title: sale ? 'Edit sale' : 'Add sale', narrow: true,
+    body: html`<h1>${sale ? 'Edit sale' : 'Add sale'}</h1>
+    <form method="post" action="${sale ? `/admin/sales/${sale.id}` : '/admin/sales'}" class="stack">${csrf(ctx)}
+      ${pickOne('site_id', 'Site', [['', 'Pick a site'], ...sites.map((s) => [s.id, s.name])])}
+      ${pickOne('user_id', 'Shared by', [['', 'Public page'], ...members.map((m) => [m.id, m.name])])}
+      <div class="pair">
+        ${field({ label: 'Commission', name: 'amount', value: values.amount, error: errors.amount, attrs: html`required inputmode="decimal" maxlength="20" autocomplete="off"` })}
+        ${field({ label: 'Currency', name: 'currency', value: values.currency, error: errors.currency, attrs: html`required maxlength="3" autocomplete="off" spellcheck="false"` })}
+      </div>
+      <div class="pair">
+        ${field({ label: 'Date', name: 'date', type: 'date', value: values.date, error: errors.date, attrs: html`required max="${localDay(Date.now())}"` })}
+        ${field({ label: 'Order number', name: 'reference', value: values.reference, error: errors.reference, attrs: html`maxlength="100" placeholder="Optional" autocomplete="off"` })}
+      </div>
+      <fieldset class="radios"><legend>Status</legend>
+        ${Object.entries(SALE).map(([value, label]) => html`<label><input type="radio" name="status" value="${value}" ${values.status === value ? 'checked' : ''}> ${label}</label>`)}</fieldset>
+      <button class="primary">${sale ? 'Save changes' : 'Add sale'}</button></form>
+    ${sale ? html`<form method="post" action="/admin/sales/${sale.id}/delete" class="danger" data-confirm="Delete this sale? This cannot be undone.">${csrf(ctx)}<button class="plain">Delete sale</button></form>` : ''}`,
   });
 }
 
@@ -416,6 +602,7 @@ export function adminMembers(ctx, { users, q, values, errors, rowError }) {
                 <input id="pw-${user.id}" name="password" required minlength="${MIN_PASSWORD}" maxlength="200" autocomplete="off">
                 ${rowError?.id === user.id ? html`<p class="error">${rowError.message}</p>` : ''}</div>
               <button>Set password</button></form>
+            ${act(user, 'delete', 'Delete member', '', `Delete ${user.name}? Their links stop working. Their clicks and sales stay, shown as Public page.`)}
           </div></details></div>`}</td></tr>`;
       })}</tbody></table>` : empty('Nobody matches', 'Try part of the name or email.')}</div>`,
   });
@@ -439,11 +626,21 @@ export function adminSettings(ctx, { values, errors }) {
         ${radio('registration', 'open', 'Anyone, right away')}
         ${radio('registration', 'approval', 'Anyone, after I approve them')}
         ${radio('registration', 'closed', 'Only people I add')}</fieldset>
+      <h2>Sales</h2>
+      <div class="pair">
+        ${field({ label: 'Main currency', name: 'currency', value: values.currency, error: errors.currency, attrs: html`required maxlength="3" autocomplete="off" spellcheck="false"` })}
+        ${field({ label: 'Member share, %', name: 'member_share', value: values.member_share, error: errors.member_share, attrs: html`required inputmode="numeric" maxlength="3" autocomplete="off" aria-describedby="share-hint"` })}
+      </div>
+      <p class="hint" id="share-hint">Members see this part of each commission as theirs. With 0 they see their sales without amounts. A change applies to new sales only.</p>
       <h2>Click history</h2>
       <div class="field"><label for="retention_days">Keep clicks for</label>
         <p class="hint" id="retention-hint">Older clicks are deleted for good, starting when you save</p>
         <select id="retention_days" name="retention_days" aria-describedby="retention-hint">${options([['30', '30 days'], ['90', '90 days'], ['365', '1 year'], ['730', '2 years'], ['0', 'Forever']], values.retention_days)}</select></div>
       <button class="primary">Save changes</button>
-    </form>`,
+    </form>
+    <h2>Backup</h2>
+    <form method="post" action="/admin/backup" class="stack">${csrf(ctx)}
+      <p>One file with all sites, clicks, sales, members and settings. Keep it private.</p>
+      <button>Download backup</button></form>`,
   });
 }
