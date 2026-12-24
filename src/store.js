@@ -144,6 +144,7 @@ export function readSite(db, body, ownId = 0) {
     notes: text('notes', 2000),
     subid_param: text('subid_param', 40),
     status: body.get('status') === 'paused' ? 'paused' : 'active',
+    ends_on: text('ends_on', 10),
   };
   const errors = {};
   const url = parseUrl(values.url);
@@ -155,17 +156,22 @@ export function readSite(db, body, ownId = 0) {
   if (values.subid_param && !/^[\w.-]+$/.test(values.subid_param)) {
     errors.subid_param = 'Use only letters, numbers, dots, dashes and underscores.';
   }
+  if (values.ends_on && (!/^\d{4}-\d{2}-\d{2}$/.test(values.ends_on) || Number.isNaN(Date.parse(values.ends_on)))) {
+    errors.ends_on = 'Pick a date, or leave it empty.';
+  } else if (values.ends_on && values.status === 'active' && values.ends_on < localDay(Date.now())) {
+    errors.ends_on = 'This day has passed. Pick a later one, or leave it empty.';
+  }
   if (values.slug && db.prepare('SELECT 1 FROM sites WHERE slug = ? AND id <> ?').get(values.slug, ownId)) {
     errors.slug = 'Another site already uses this short name.';
   }
   return { values, errors };
 }
 
-const SITE_FIELDS = ['name', 'slug', 'url', 'category', 'commission', 'description', 'notes', 'subid_param', 'status'];
+const SITE_FIELDS = ['name', 'slug', 'url', 'category', 'commission', 'description', 'notes', 'subid_param', 'status', 'ends_on'];
 
 export function addSite(db, values) {
   const now = Date.now();
-  const row = { category: '', commission: '', description: '', notes: '', subid_param: '', status: 'active', ...values };
+  const row = { category: '', commission: '', description: '', notes: '', subid_param: '', status: 'active', ends_on: '', ...values };
   row.slug = freeSlug(db, row.slug || slugify(row.name));
   return Number(db.prepare(`
     INSERT INTO sites (${SITE_FIELDS.join(', ')}, postback_key, created_at, updated_at)
@@ -232,16 +238,22 @@ export const listUsers = (db, q = '') => db.prepare(`
   ORDER BY u.status = 'pending' DESC, u.name COLLATE NOCASE
 `).all(like(q), like(q), like(q));
 
+/** Pauses sites whose last day has passed. */
+export const pauseEnded = (db, today) =>
+  db.prepare("UPDATE sites SET status = 'paused', updated_at = ? WHERE status = 'active' AND ends_on <> '' AND ends_on < ?")
+    .run(Date.now(), today);
+
+/** Activating a site whose end date has passed also clears that date, or it would pause again. */
 export function bulkSites(db, ids, action, category = '') {
   const run = {
-    activate: "UPDATE sites SET status = 'active', updated_at = ? WHERE id = ?",
+    activate: "UPDATE sites SET status = 'active', ends_on = CASE WHEN ends_on < ? THEN '' ELSE ends_on END, updated_at = ? WHERE id = ?",
     pause: "UPDATE sites SET status = 'paused', updated_at = ? WHERE id = ?",
     category: 'UPDATE sites SET category = ?, updated_at = ? WHERE id = ?',
     delete: 'DELETE FROM sites WHERE id = ?',
   }[action];
   if (!run) return false;
   const statement = db.prepare(run);
-  const before = { category: [category, Date.now()], delete: [] }[action] ?? [Date.now()];
+  const before = { activate: [localDay(Date.now()), Date.now()], pause: [Date.now()], category: [category, Date.now()], delete: [] }[action];
   db.exec('BEGIN');
   try {
     for (const id of ids) statement.run(...before, id);
@@ -261,12 +273,12 @@ export function periodTotals(db, from, to) {
   return { ...clicks, ...sales };
 }
 
-export function dailyTotals(db, days) {
+export function dailyTotals(db, days, userId = null) {
   const labels = lastDays(days);
   const rows = db.prepare(`
     SELECT date(ts / 1000, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
-    FROM clicks WHERE bot = 0 AND ts >= ? GROUP BY day
-  `).all(startOfDaysAgo(days));
+    FROM clicks WHERE bot = 0 AND ts >= ? ${userId ? 'AND user_id = ?' : ''} GROUP BY day
+  `).all(startOfDaysAgo(days), ...(userId ? [userId] : []));
   const byDay = new Map(rows.map((row) => [row.day, row.n]));
   return { labels, counts: labels.map((day) => byDay.get(day) ?? 0) };
 }
@@ -292,6 +304,7 @@ export function attention(db) {
   return {
     members: one("SELECT COUNT(*) AS n FROM users WHERE status = 'pending'"),
     sales: one("SELECT COUNT(*) AS n FROM sales WHERE status = 'pending'"),
+    ending: db.prepare("SELECT id, name, ends_on FROM sites WHERE status = 'active' AND ends_on <> '' AND ends_on <= ? ORDER BY ends_on LIMIT 5").all(localDay(Date.now() + 7 * 86_400_000)),
     unclicked: one(`SELECT COUNT(*) AS n FROM sites s WHERE status = 'active' AND created_at < ?
       AND NOT EXISTS (SELECT 1 FROM clicks c WHERE c.site_id = s.id AND c.bot = 0)`, Date.now() - 7 * 86_400_000),
   };

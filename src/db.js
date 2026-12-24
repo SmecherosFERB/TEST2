@@ -76,11 +76,9 @@ export function openDb(path) {
   return db;
 }
 
-/** Brings an older database up to date. Each step runs once, tracked by user_version. */
-function migrate(db) {
-  if (db.prepare('PRAGMA user_version').get().user_version >= 1) return;
-  db.exec('BEGIN IMMEDIATE');
-  try {
+/** Changes to the first version's tables, oldest first. Never edit a step that was released: add a new one. */
+const STEPS = [
+  (db) => {
     db.exec(`
       ALTER TABLE sites ADD COLUMN postback_key TEXT NOT NULL DEFAULT '';
       ALTER TABLE clicks ADD COLUMN tag TEXT NOT NULL DEFAULT '';
@@ -110,10 +108,25 @@ function migrate(db) {
     `);
     const setKey = db.prepare('UPDATE sites SET postback_key = ? WHERE id = ?');
     for (const { id } of db.prepare('SELECT id FROM sites').all()) setKey.run(randomCode(24), id);
-    db.exec('CREATE UNIQUE INDEX sites_postback ON sites (postback_key); PRAGMA user_version = 1; COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
+    db.exec('CREATE UNIQUE INDEX sites_postback ON sites (postback_key)');
+  },
+  // The last day of an offer, as YYYY-MM-DD in local time. Empty means it has no end.
+  (db) => db.exec("ALTER TABLE sites ADD COLUMN ends_on TEXT NOT NULL DEFAULT ''"),
+];
+
+/** Brings an older database up to date. Each step runs once, tracked by user_version. */
+function migrate(db) {
+  const done = db.prepare('PRAGMA user_version').get().user_version;
+  if (done > STEPS.length) throw new Error('This database was made by a newer version of Linkdesk. Update the app first.');
+  for (let version = done; version < STEPS.length; version += 1) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      STEPS[version](db);
+      db.exec(`PRAGMA user_version = ${version + 1}; COMMIT`);
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   }
 }
 

@@ -123,7 +123,7 @@ const pageLinks = (ctx, { pages, current }, [back, next] = ['Previous', 'Next'])
 const chart = (labels, counts, width, height, label) => {
   const max = Math.max(1, ...counts);
   return html`<div class="chart">
-    <p class="scale">${plural(max, 'click')}</p>
+    <p class="scale">${plural(Math.max(...counts), 'click')}</p>
     ${bars(labels, counts, max, { width, height, gap: 3, label })}
     <p class="axis"><span>${DAY(labels[0])}</span><span>Today</span></p>
   </div>`;
@@ -305,9 +305,9 @@ export function adminOverview(ctx, { days, totals, before, daily, sales, attenti
     proxyIgnored && html`<li>Linkdesk seems to run behind a proxy, so all visitors look like one and some clicks are not counted. Start it with <b>TRUST_PROXY=1</b> to fix this.</li>`,
     attention.members && html`<li><a href="/admin/members">${plural(attention.members, 'member')}</a> waiting for approval</li>`,
     attention.sales && html`<li><a href="/admin/sales?status=pending&days=0">${plural(attention.sales, 'sale')}</a> still pending</li>`,
+    ...attention.ending.map((site) => html`<li><a href="/admin/sites/${site.id}">${site.name}</a> ends ${site.ends_on === localDay(Date.now()) ? 'today' : `on ${DAY(site.ends_on)}`}</li>`),
     attention.unclicked && html`<li><a href="/admin/sites?clicked=no&status=active">${plural(attention.unclicked, 'active site')}</a> never clicked in over a week</li>`,
   ].filter(Boolean);
-  const period = `days=${days}`;
   return layout(ctx, {
     title: 'Overview', wide: true,
     body: html`
@@ -323,7 +323,7 @@ export function adminOverview(ctx, { days, totals, before, daily, sales, attenti
     ${chart(daily.labels, daily.counts, 1136, 180, 'All sites')}
     <div class="columns">
       ${ranking('Top sites', sites, (row) => `/admin/sites/${row.id}`)}
-      ${ranking('Shared by', members, (row) => `/admin/clicks?member=${row.id ?? 'public'}&${period}`)}
+      ${ranking('Shared by', members, (row) => (row.id ? `/admin/members/${row.id}` : `/admin/clicks?member=public&days=${days}`))}
       ${ranking('Came from', sources)}
     </div>`,
   });
@@ -337,7 +337,7 @@ export function adminSites(ctx, { filter, sites, found, clicked, pager, siteCoun
     body: html`
     <div class="head">
       <h1>Sites</h1>
-      <div class="actions"><a class="button" href="/admin/sites/import">Add many</a><a class="button primary" href="/admin/sites/new">Add site</a></div>
+      ${siteCount ? html`<div class="actions"><a class="button" href="/admin/sites/import">Add many</a><a class="button primary" href="/admin/sites/new">Add site</a></div>` : ''}
     </div>
     ${siteCount === 0 ? empty('Add your first site', 'Paste an affiliate link and you get a tracked link that records every click.',
       html`<p class="actions"><a class="button primary" href="/admin/sites/new">Add site</a><a class="button" href="/admin/sites/import">Add many</a></p>`) : html`
@@ -364,7 +364,7 @@ export function adminSites(ctx, { filter, sites, found, clicked, pager, siteCoun
       <thead><tr><th class="tick"><input type="checkbox" data-all aria-label="Select all sites on this page"></th><th>Site</th><th>Last clicked</th><th>Last 14 days</th><th class="num">Clicks</th><th class="num">Visitors</th><th>Status</th><th><span class="sr">Tracked link</span></th></tr></thead>
       <tbody>${sites.map((site) => html`<tr data-site="${site.id}">
         <td class="tick"><input type="checkbox" name="id" value="${site.id}" form="bulk" aria-label="Select ${site.name}"></td>
-        <td class="main"><a href="/admin/sites/${site.id}"><strong>${site.name}</strong></a><span class="sub">${[domainOf(site.url), site.category, site.commission].filter(Boolean).join(', ')}</span></td>
+        <td class="main"><a href="/admin/sites/${site.id}"><strong>${site.name}</strong></a><span class="sub">${[domainOf(site.url), site.category, site.commission, site.ends_on && `${site.ends_on < localDay(Date.now()) ? 'ended' : 'ends'} ${DAY(site.ends_on)}`].filter(Boolean).join(', ')}</span></td>
         <td data-label="Last clicked" data-last>${lastClicked(site.last)}</td>
         <td data-label="Last 14 days" data-bars>${bars(daily.labels, daily.get(site.id), max, { width: 126, height: 28, label: site.name })}</td>
         <td class="num" data-label="Clicks" data-total>${number(site.total)}</td>
@@ -393,6 +393,7 @@ function siteFields({ values, errors, categories }) {
       ${field({ label: 'Short name in the link', name: 'slug', value: values.slug, error: errors.slug, hint: 'Links you already shared stop working if you change this', attrs: html`maxlength="60" autocomplete="off" spellcheck="false"` })}
       ${field({ label: 'Sub-ID parameter', name: 'subid_param', value: values.subid_param, error: errors.subid_param, hint: 'If the program supports it (often “subid” or “aff_sub”), each click sends the member code and click number, so you can match sales to members', attrs: html`maxlength="40" autocomplete="off" spellcheck="false"` })}
     </details>
+    ${field({ label: 'Last day of the offer', name: 'ends_on', type: 'date', value: values.ends_on, error: errors.ends_on, hint: 'Leave empty if it has no end. The link pauses itself after this day' })}
     <fieldset class="radios"><legend>Status</legend>
       <label><input type="radio" name="status" value="active" ${values.status !== 'paused' ? 'checked' : ''}> Active</label>
       <label><input type="radio" name="status" value="paused" ${values.status === 'paused' ? 'checked' : ''}> Paused, link stops working</label>
@@ -567,11 +568,12 @@ export function adminSale(ctx, { sale, values, errors, sites, members }) {
 
 // ---------- admin: members ----------
 
-const STATUS = { active: 'Active', pending: 'Waiting for approval', suspended: 'Suspended' };
+const ACCESS = { active: '', pending: 'Waiting for approval', suspended: 'Suspended' };
 
-export function adminMembers(ctx, { users, q, values, errors, rowError }) {
-  const act = (user, action, label, cls = '', confirm = '') => html`<form method="post" action="/admin/members/${user.id}" ${confirm ? html`data-confirm="${confirm}"` : ''}>${csrf(ctx)}
-    <button name="action" value="${action}" class="${cls}">${label}</button></form>`;
+const memberAction = (ctx, member, action, label, { cls = '', confirm = '', from = '' } = {}) => html`<form method="post" action="/admin/members/${member.id}" ${confirm ? html`data-confirm="${confirm}"` : ''}>${csrf(ctx)}
+  ${from ? html`<input type="hidden" name="from" value="${from}">` : ''}<button name="action" value="${action}" class="${cls}">${label}</button></form>`;
+
+export function adminMembers(ctx, { users, q, values, errors }) {
   return layout(ctx, {
     title: 'Members', wide: true,
     body: html`
@@ -579,32 +581,66 @@ export function adminMembers(ctx, { users, q, values, errors, rowError }) {
     <details class="add" ${Object.keys(errors).length ? 'open' : ''}><summary class="button primary">Add member</summary>
       <form method="post" action="/admin/members" class="stack">${csrf(ctx)}${personFields(values, errors)}
         <fieldset class="radios"><legend>Access</legend>
-          <label><input type="radio" name="role" value="member" ${values.role !== 'admin' ? 'checked' : ''}> Member, sees only their own links and clicks</label>
+          <label><input type="radio" name="role" value="member" ${values.role !== 'admin' ? 'checked' : ''}> Member, sees only their own links, clicks and sales</label>
           <label><input type="radio" name="role" value="admin" ${values.role === 'admin' ? 'checked' : ''}> Admin, controls everything</label></fieldset>
         <button class="primary">Add member</button></form></details>
     <form class="filters" role="search" data-live><input type="search" name="q" value="${q}" placeholder="Search name or email" aria-label="Search members"><button class="nojs">Search</button></form>
     <div id="results">${users.length ? html`<table class="rows">
       <thead><tr><th>Member</th><th>Access</th><th class="num">Clicks</th><th>Last click</th><th><span class="sr">Actions</span></th></tr></thead>
-      <tbody>${users.map((user) => {
-        const self = user.id === ctx.user.id;
-        return html`<tr>
-        <td class="main"><strong>${user.name}</strong>${self ? ' (you)' : ''}<span class="sub">${user.email}</span></td>
-        <td data-label="Access">${user.role === 'admin' ? 'Admin' : 'Member'}${user.status !== 'active' ? html`<span class="sub state">${STATUS[user.status]}</span>` : ''}</td>
-        <td class="num" data-label="Clicks">${user.total ? html`<a href="/admin/clicks?member=${user.id}&days=0">${number(user.total)}</a>` : 0}</td>
+      <tbody>${users.map((user) => html`<tr>
+        <td class="main"><a href="/admin/members/${user.id}"><strong>${user.name}</strong></a>${user.id === ctx.user.id ? ' (you)' : ''}<span class="sub">${user.email}</span></td>
+        <td data-label="Access">${user.role === 'admin' ? 'Admin' : 'Member'}${ACCESS[user.status] ? html`<span class="sub state">${ACCESS[user.status]}</span>` : ''}</td>
+        <td class="num" data-label="Clicks">${number(user.total)}</td>
         <td data-label="Last click">${lastClicked(user.last)}</td>
-        <td class="end">${self ? html`<a href="/account">Edit account</a>` : html`<div class="actions">
-          ${user.status === 'pending' ? act(user, 'activate', 'Approve', 'primary') : ''}
-          <details class="menu" ${rowError?.id === user.id ? 'open' : ''}><summary class="button">Manage</summary><div>
-            ${user.status === 'suspended' ? act(user, 'activate', 'Restore access') : act(user, 'suspend', user.status === 'pending' ? 'Reject' : 'Suspend', '', `Suspend ${user.name}? Their links stop working until you restore access.`)}
-            ${user.role === 'admin' ? act(user, 'demote', 'Remove admin access') : act(user, 'promote', 'Make admin', '', `Give ${user.name} full control of sites, members and settings?`)}
-            <form method="post" action="/admin/members/${user.id}" class="stack">${csrf(ctx)}<input type="hidden" name="action" value="password">
-              <div class="field"><label for="pw-${user.id}">New password</label>
-                <input id="pw-${user.id}" name="password" required minlength="${MIN_PASSWORD}" maxlength="200" autocomplete="off">
-                ${rowError?.id === user.id ? html`<p class="error">${rowError.message}</p>` : ''}</div>
-              <button>Set password</button></form>
-            ${act(user, 'delete', 'Delete member', '', `Delete ${user.name}? Their links stop working. Their clicks and sales stay, shown as Public page.`)}
-          </div></details></div>`}</td></tr>`;
-      })}</tbody></table>` : empty('Nobody matches', 'Try part of the name or email.')}</div>`,
+        <td class="end"><div class="actions">${user.status === 'pending' ? memberAction(ctx, user, 'activate', 'Approve', { cls: 'primary', from: 'list' }) : ''}
+          <a class="button" href="/admin/members/${user.id}" aria-label="Open ${user.name}">Open</a></div></td></tr>`)}</tbody></table>`
+      : empty('Nobody matches', 'Try part of the name or email.')}</div>`,
+  });
+}
+
+export function adminMember(ctx, { member, values, errors, totals, daily, sites, sources, recent, sales }) {
+  const self = member.id === ctx.user.id;
+  const act = (action, label, options) => memberAction(ctx, member, action, label, options);
+  const access = { active: member.role === 'admin' ? 'Admin' : 'Member' }[member.status] ?? ACCESS[member.status];
+  const money = ['approved', 'pending'].map((status) => amounts(sales, status) && `${amounts(sales, status)} ${status}`).filter(Boolean).join(', ');
+  const made = saleCount(sales, 'approved', 'pending');
+  return layout(ctx, {
+    title: member.name, wide: true,
+    body: html`
+    <p class="back"><a href="/admin/members">All members</a></p>
+    <div class="head"><div><h1>${member.name}</h1><p class="lead">${access}. ${totals.total
+      ? html`<a href="/admin/clicks?member=${member.id}&days=0">${plural(totals.total, 'click')}</a> from ${plural(totals.visitors, 'visitor')}`
+      : 'No clicks yet'}${made ? html`, <a href="/admin/sales?member=${member.id}&days=0">${plural(made, 'sale')}</a>: ${money}` : ''}.</p></div>
+      ${member.status === 'pending' ? act('activate', 'Approve', { cls: 'primary' }) : ''}</div>
+    <div class="split">
+      <section aria-label="Edit member">
+        <h2>Details</h2>
+        ${self ? html`<p class="gap">This is your own account. <a href="/account">Change your name or password</a></p>` : html`
+        <form method="post" action="/admin/members/${member.id}" class="stack">${csrf(ctx)}<input type="hidden" name="action" value="edit">
+          ${field({ label: 'Name', name: 'name', value: values.name, error: errors.name, attrs: html`required maxlength="80" autocomplete="off"` })}
+          ${field({ label: 'Email', name: 'email', type: 'email', value: values.email, error: errors.email, hint: 'Used to log in', attrs: html`required maxlength="200" autocomplete="off"` })}
+          <button class="primary">Save changes</button></form>
+        <h2 class="next">New password</h2>
+        <form method="post" action="/admin/members/${member.id}" class="stack">${csrf(ctx)}<input type="hidden" name="action" value="password">
+          ${field({ label: 'Password', name: 'password', error: errors.password, hint: `At least ${MIN_PASSWORD} characters. Logs them out everywhere, so send them the new one`, attrs: html`required minlength="${MIN_PASSWORD}" maxlength="200" autocomplete="off" spellcheck="false"` })}
+          <button>Set password</button></form>
+        <h2 class="next">Access</h2>
+        <div class="actions gap">
+          ${member.role === 'admin' ? act('demote', 'Remove admin access') : act('promote', 'Make admin', { confirm: `Give ${member.name} full control of sites, members and settings?` })}
+          ${member.status === 'suspended' ? act('activate', 'Restore access')
+            : act('suspend', member.status === 'pending' ? 'Reject' : 'Suspend', { confirm: `Suspend ${member.name}? They cannot log in and their links stop working until you restore access.` })}
+        </div>
+        <div class="danger">${act('delete', 'Delete member', { cls: 'plain', confirm: `Delete ${member.name}? Their links stop working. Their clicks and sales stay, shown as Public page.` })}</div>`}
+      </section>
+      <section aria-label="Clicks">
+        <h2>Clicks, last 30 days</h2>
+        ${chart(daily.labels, daily.counts, 600, 140, member.name)}
+        ${totals.total ? html`<div class="columns even">${ranking('Top sites', sites, (row) => `/admin/sites/${row.id}`)}${ranking('Came from', sources)}</div>
+        <div class="head small"><h2>Latest clicks</h2><a href="/admin/clicks?member=${member.id}&days=0">See all</a></div>
+        <table class="rows compact"><thead><tr><th>When</th><th>Site</th><th>Came from</th><th>Device</th></tr></thead>
+          <tbody>${recent.map((c) => html`<tr><td class="main">${when(c.ts)}</td><td data-label="Site">${c.site_name}</td><td data-label="Came from">${cameFrom(c)}</td><td data-label="Device">${c.device}</td></tr>`)}</tbody></table>` : ''}
+      </section>
+    </div>`,
   });
 }
 

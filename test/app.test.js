@@ -6,7 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { createApp } from '../src/app.js';
 import { openDb } from '../src/db.js';
-import { addParam, cleanTag, csv, html, isBot, parseAmount, parseUrl, relativeTime } from '../src/util.js';
+import { pauseEnded } from '../src/store.js';
+import { addParam, cleanTag, csv, html, isBot, localDay, parseAmount, parseUrl, relativeTime } from '../src/util.js';
 
 const BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0 Safari/537.36';
 let app;
@@ -212,7 +213,7 @@ test('members see their share, fixed when the sale was made', async () => {
 
 test('members cannot reach or change anything in the admin area', async () => {
   const { id } = siteRow('Shop');
-  for (const path of ['/admin/sites', `/admin/sites/${id}`, '/admin/clicks', '/admin/clicks.csv', '/admin/members', '/admin/settings', '/admin/pulse', '/admin/overview', '/admin/sales', '/admin/sales.csv', '/admin/sites.csv']) {
+  for (const path of ['/admin/sites', `/admin/sites/${id}`, '/admin/clicks', '/admin/clicks.csv', '/admin/members', '/admin/members/1', '/admin/settings', '/admin/pulse', '/admin/overview', '/admin/sales', '/admin/sales.csv', '/admin/sites.csv']) {
     assert.equal((await member.get(path)).status, 403, path);
     assert.equal((await visitor.get(path)).headers.get('location'), '/login', path);
   }
@@ -349,6 +350,32 @@ test('several sites change at once', async () => {
   assert.ok(siteRow('Shop'));
 });
 
+test('an offer pauses itself after its last day', async () => {
+  const day = (offset) => localDay(Date.now() + offset * 86_400_000);
+  assert.equal((await admin.post('/admin/sites', { name: 'Past', url: 'https://past.example.com', ends_on: day(-1) })).status, 422);
+  assert.equal((await admin.post('/admin/sites', { name: 'Past', url: 'https://past.example.com', ends_on: '2026-99-99' })).status, 422);
+  await admin.post('/admin/sites', { name: 'Promo', url: 'https://promo.example.com', ends_on: day(0) });
+  assert.equal((await visitor.get('/go/promo')).status, 302, 'the last day still counts');
+  assert.match(await (await admin.get('/admin/overview')).text(), /Promo<\/a> ends today/);
+
+  pauseEnded(app.db, day(1));
+  assert.equal((await visitor.get('/go/promo')).status, 410);
+  app.db.prepare("UPDATE sites SET ends_on = ? WHERE name = 'Promo'").run(day(-1));
+  await admin.post(`/admin/sites/${siteRow('Promo').id}/status`, { status: 'active' });
+  assert.deepEqual([siteRow('Promo').status, siteRow('Promo').ends_on], ['active', ''], 'activating again removes the old date');
+});
+
+test('admins correct a member’s name and email', async () => {
+  await admin.post('/admin/members', { name: 'Dan', email: 'dna@example.com', password: PASSWORD });
+  const { id } = userRow('dna@example.com');
+  assert.equal((await admin.post(`/admin/members/${id}`, { action: 'edit', name: 'Dan', email: 'boss@example.com' })).status, 422);
+  await admin.post(`/admin/members/${id}`, { action: 'edit', name: 'Dan P', email: 'Dan@example.com' });
+  assert.equal(userRow('dan@example.com').name, 'Dan P');
+  assert.match(await (await admin.get(`/admin/members/${id}`)).text(), /No clicks yet/);
+  assert.equal((await admin.post(`/admin/members/${id}`, { action: 'password', password: 'short' })).status, 422);
+  assert.equal((await admin.get('/admin/members/99999')).status, 404);
+});
+
 test('overview, long lists and downloads work', async () => {
   assert.match(await (await admin.get('/admin/overview', { 'X-Forwarded-For': '1.2.3.4' })).text(), /TRUST_PROXY=1/);
   for (const days of [7, 30, 90, 'x']) assert.equal((await admin.get(`/admin/overview?days=${days}`)).status, 200);
@@ -387,6 +414,10 @@ test('a database from the first version is upgraded without losing anything', ()
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sales').get().n, 0);
     db.close();
   }
+  const newer = new DatabaseSync(path);
+  newer.exec('PRAGMA user_version = 99');
+  newer.close();
+  assert.throws(() => openDb(path), /newer version/);
   rmSync(dir, { recursive: true });
 });
 

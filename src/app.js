@@ -70,6 +70,16 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
   };
   prune();
+
+  let checkedDay = '';
+  /** Runs with the first request of each day, so an ended offer never gets another click. */
+  function closeEndedOffers() {
+    const today = localDay(Date.now());
+    if (today === checkedDay) return;
+    store.pauseEnded(db, today);
+    checkedDay = today;
+  }
+
   const timer = setInterval(prune, HOUR);
   timer.unref();
 
@@ -135,7 +145,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     return user;
   }
 
-  function readPerson(body, { needPassword = true } = {}) {
+  function readPerson(body, { needPassword = true, ownId = 0 } = {}) {
     const values = {
       name: (body.get('name') ?? '').trim().slice(0, 80),
       email: (body.get('email') ?? '').trim().toLowerCase().slice(0, 200),
@@ -144,7 +154,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     const errors = {};
     if (!values.name) errors.name = 'Enter a name.';
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email)) errors.email = 'Enter an email address, like ana@example.com.';
-    else if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(values.email)) errors.email = 'An account with this email already exists.';
+    else if (db.prepare('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(values.email, ownId)) errors.email = 'An account with this email already exists.';
     if (needPassword) Object.assign(errors, passwordError(password));
     return { values, password, errors };
   }
@@ -302,6 +312,19 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     const q = (ctx.query.get('q') ?? '').trim().slice(0, 100);
     return page(ctx, views.adminMembers(ctx, { users: store.listUsers(db, q), q, values: {}, errors: {}, ...form }), status);
   };
+
+  function memberPage(ctx, member, { values, errors = {} } = {}, status = 200) {
+    const filter = { member: member.id };
+    return page(ctx, views.adminMember(ctx, {
+      member, errors, values: values ?? member,
+      totals: store.countClicks(db, filter),
+      daily: store.dailyTotals(db, 30, member.id),
+      sites: store.rank(db, 'sites', 30, { userId: member.id }),
+      sources: store.rank(db, 'sources', 30, { userId: member.id }),
+      recent: store.listClicks(db, filter, 10),
+      sales: store.sumSales(db, filter),
+    }), status);
+  }
 
   async function signIn(ctx, userId, location) {
     const { token, maxAge } = createSession(db, userId);
@@ -497,7 +520,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     ['POST', /^\/admin\/sites\/(\d+)\/status$/, 'admin', (ctx, id) => {
       const site = findSite(id);
       const status = ctx.body.get('status') === 'paused' ? 'paused' : 'active';
-      db.prepare('UPDATE sites SET status = ?, updated_at = ? WHERE id = ?').run(status, Date.now(), site.id);
+      store.bulkSites(db, [site.id], status === 'active' ? 'activate' : 'pause');
       if (ctx.req.headers.accept === 'application/json') return send(ctx, 200, JSON.stringify({ status }), { 'Content-Type': 'application/json' });
       return backTo(ctx, '/admin/sites', 'saved');
     }],
@@ -584,28 +607,38 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
       store.addUser(db, { ...values, password: await hashPassword(password), role });
       return redirect(ctx, '/admin/members?ok=member');
     }],
+    ['GET', /^\/admin\/members\/(\d+)$/, 'admin', (ctx, id) => memberPage(ctx, findUser(id))],
     ['POST', /^\/admin\/members\/(\d+)$/, 'admin', async (ctx, id) => {
       const user = findUser(id);
       const action = ctx.body.get('action');
+      const own = `/admin/members/${user.id}`;
+      // Approving from the list stays on the list; everything else happens on the member's page.
+      const done = (code) => backTo(ctx, ctx.body.get('from') === 'list' ? '/admin/members' : own, code);
       // An admin cannot lock themselves out, so there is always at least one working admin.
-      if (user.id === ctx.user.id) return backTo(ctx, '/admin/members', 'self');
+      if (user.id === ctx.user.id) return done('self');
+      if (action === 'edit') {
+        const { values, errors } = readPerson(ctx.body, { needPassword: false, ownId: user.id });
+        if (Object.keys(errors).length) return memberPage(ctx, user, { values, errors }, 422);
+        db.prepare('UPDATE users SET name = ?, email = ? WHERE id = ?').run(values.name, values.email, user.id);
+        return done('saved');
+      }
       if (action === 'password') {
         const password = ctx.body.get('password') ?? '';
-        const error = passwordError(password).password;
-        if (error) return membersPage(ctx, { rowError: { id: user.id, message: error } }, 422);
+        const errors = passwordError(password);
+        if (errors.password) return memberPage(ctx, user, { errors }, 422);
         db.prepare('UPDATE users SET password = ? WHERE id = ?').run(await hashPassword(password), user.id);
         endUserSessions(db, user.id);
-        return backTo(ctx, '/admin/members', 'password');
+        return done('password');
       }
       if (action === 'delete') {
         db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
-        return backTo(ctx, '/admin/members', 'memberdeleted');
+        return redirect(ctx, '/admin/members?ok=memberdeleted');
       }
       const change = { activate: ['status', 'active'], suspend: ['status', 'suspended'], promote: ['role', 'admin'], demote: ['role', 'member'] }[action];
       if (!change) throw new HttpError(400, 'Unknown action', 'Go back and try again.');
       db.prepare(`UPDATE users SET ${change[0]} = ? WHERE id = ?`).run(change[1], user.id);
       if (action === 'suspend') endUserSessions(db, user.id);
-      return backTo(ctx, '/admin/members', 'saved');
+      return done('saved');
     }],
 
     // ----- admin: settings -----
@@ -657,6 +690,7 @@ export function createApp({ dbPath, baseUrl = '', trustProxy = false }) {
     };
     try {
       const method = req.method === 'HEAD' ? 'GET' : req.method;
+      closeEndedOffers();
       const route = routes.find(([methods, pattern]) => methods.includes(method) && pattern.test(pathname));
       if (!route) throw notFound();
       const [, pattern, guard, handler] = route;

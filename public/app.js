@@ -37,16 +37,7 @@ async function copy(text) {
 document.addEventListener('click', (event) => {
   const button = event.target.closest('[data-copy]');
   if (button) copy(button.dataset.copy);
-  for (const menu of document.querySelectorAll('.menu[open]')) if (!menu.contains(event.target)) menu.open = false;
 });
-document.addEventListener('keydown', (event) => {
-  if (event.key !== 'Escape') return;
-  for (const menu of document.querySelectorAll('.menu[open]')) {
-    menu.open = false;
-    $('summary', menu).focus();
-  }
-});
-
 document.addEventListener('submit', async (event) => {
   const form = event.target;
   const question = event.submitter?.dataset.confirm ?? form.dataset.confirm;
