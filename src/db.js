@@ -126,6 +126,18 @@ const STEPS = [
     );
     CREATE INDEX payouts_user ON payouts (user_id, ts);
   `),
+  // How many clicks were deleted for being too old, and the time of the last one,
+  // so a link that was clicked long ago never shows up as never clicked.
+  (db) => db.exec(`
+    CREATE TABLE old_clicks (
+      site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      total INTEGER NOT NULL,
+      last INTEGER NOT NULL
+    );
+    CREATE INDEX old_clicks_site ON old_clicks (site_id);
+    CREATE INDEX old_clicks_user ON old_clicks (user_id);
+  `),
 ];
 
 /** Brings an older database up to date. Each step runs once, tracked by user_version. */

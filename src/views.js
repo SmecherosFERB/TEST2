@@ -151,6 +151,8 @@ const amounts = (sums, status, key = 'amount') =>
 /** Adds up one column of the balance rows, such as "€12.00 + $3.00". Empty when there is nothing. */
 const money = (rows, key) => rows.filter((row) => row[key] > 0).map((row) => formatMoney(row[key], row.currency)).join(' + ');
 
+const olderClicks = (old) => (old.total ? ` ${plural(old.total, 'older click')} no longer listed, the last on ${localDay(old.last)}.` : '');
+
 const saleCount = (sums, ...statuses) =>
   sums.filter((row) => statuses.includes(row.status)).reduce((total, row) => total + row.n, 0);
 
@@ -440,14 +442,14 @@ const postbackHelp = (ctx, site) => html`<details class="postback"><summary>Reco
   <form method="post" action="/admin/sites/${site.id}/postback" data-confirm="Create a new address? The current one stops working right away.">${csrf(ctx)}<button>Create a new address</button></form>
 </details>`;
 
-export function adminSite(ctx, { site, values, errors, categories, totals, labels, counts, recent, sales }) {
+export function adminSite(ctx, { site, values, errors, categories, totals, old, labels, counts, recent, sales }) {
   return layout(ctx, {
     title: site.name, wide: true,
     body: html`
     <p class="back"><a href="/admin/sites">All sites</a></p>
     <div class="head"><div><h1>${site.name}</h1><p class="lead">${totals.total
       ? `${plural(totals.total, 'click')} from ${plural(totals.visitors, 'visitor')}.`
-      : 'Nobody has clicked this link yet.'}</p></div>
+      : old.total ? 'No recent clicks.' : 'Nobody has clicked this link yet.'}${olderClicks(old)}</p></div>
       ${copyable(`${ctx.base}/go/${site.slug}`, 'Tracked link')}</div>
     <div class="split">
       <section aria-label="Edit site">
@@ -625,7 +627,7 @@ function payments(ctx, { member, balance, payouts, payment, errors }) {
         <td class="end"><form method="post" action="/admin/members/${member.id}" data-confirm="Remove this payment of ${formatMoney(row.amount, row.currency)}?">${csrf(ctx)}<input type="hidden" name="payout" value="${row.id}"><button name="action" value="unpay" class="plain" aria-label="Remove payment of ${formatMoney(row.amount, row.currency)}">Remove</button></form></td></tr>`)}</tbody></table>` : ''}`;
 }
 
-export function adminMember(ctx, { member, values, errors, totals, daily, sites, sources, recent, sales, balance, payouts, payment }) {
+export function adminMember(ctx, { member, values, errors, totals, old, daily, sites, sources, recent, sales, balance, payouts, payment }) {
   const self = member.id === ctx.user.id;
   const act = (action, label, options) => memberAction(ctx, member, action, label, options);
   const access = { active: member.role === 'admin' ? 'Admin' : 'Member' }[member.status] ?? ACCESS[member.status];
@@ -637,7 +639,7 @@ export function adminMember(ctx, { member, values, errors, totals, daily, sites,
     <p class="back"><a href="/admin/members">All members</a></p>
     <div class="head"><div><h1>${member.name}</h1><p class="lead">${access}. ${totals.total
       ? html`<a href="/admin/clicks?member=${member.id}&days=0">${plural(totals.total, 'click')}</a> from ${plural(totals.visitors, 'visitor')}`
-      : 'No clicks yet'}${made ? html`, <a href="/admin/sales?member=${member.id}&days=0">${plural(made, 'sale')}</a>: ${commission}` : ''}.</p></div>
+      : old.total ? 'No recent clicks' : 'No clicks yet'}${made ? html`, <a href="/admin/sales?member=${member.id}&days=0">${plural(made, 'sale')}</a>: ${commission}` : ''}.${olderClicks(old)}</p></div>
       ${member.status === 'pending' ? act('activate', 'Approve', { cls: 'primary' }) : ''}</div>
     <div class="split">
       <section aria-label="Edit member">
@@ -698,7 +700,7 @@ export function adminSettings(ctx, { values, errors }) {
       <p class="hint" id="share-hint">Members see this part of each commission as theirs. With 0 they see their sales without amounts. A change applies to new sales only.</p>
       <h2>Click history</h2>
       <div class="field"><label for="retention_days">Keep clicks for</label>
-        <p class="hint" id="retention-hint">Older clicks are deleted for good, starting when you save</p>
+        <p class="hint" id="retention-hint">Older clicks are deleted for good, starting when you save. Their number and last date are kept</p>
         <select id="retention_days" name="retention_days" aria-describedby="retention-hint">${options([['30', '30 days'], ['90', '90 days'], ['365', '1 year'], ['730', '2 years'], ['0', 'Forever']], values.retention_days)}</select></div>
       <button class="primary">Save changes</button>
     </form>

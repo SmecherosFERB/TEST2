@@ -16,7 +16,7 @@ const SITE_SORTS = {
 export function listSites(db, { q = '', status = '', category = '', clicked = '', sort = 'recent', userId = null } = {}) {
   const where = [];
   const args = [];
-  if (userId) args.push(userId);
+  if (userId) args.push(userId, userId);
   if (q) {
     where.push(`(${['name', 'url', 'slug', 'category', 'commission', 'description', 'notes']
       .map((c) => `s.${c} LIKE ? ESCAPE '\\'`).join(' OR ')})`);
@@ -24,14 +24,16 @@ export function listSites(db, { q = '', status = '', category = '', clicked = ''
   }
   if (status) { where.push('s.status = ?'); args.push(status); }
   if (category) { where.push('s.category = ?'); args.push(category); }
-  if (clicked === 'yes') where.push('c.total > 0');
-  if (clicked === 'no') where.push('c.total IS NULL');
+  if (clicked === 'yes') where.push('(c.total > 0 OR o.latest > 0)');
+  if (clicked === 'no') where.push('c.total IS NULL AND o.latest IS NULL');
   return db.prepare(`
-    SELECT s.*, COALESCE(c.total, 0) AS total, COALESCE(c.visitors, 0) AS visitors, c.last AS last
+    SELECT s.*, COALESCE(c.total, 0) AS total, COALESCE(c.visitors, 0) AS visitors, COALESCE(c.latest, o.latest) AS last
     FROM sites s LEFT JOIN (
-      SELECT site_id, COUNT(*) AS total, COUNT(DISTINCT visitor) AS visitors, MAX(ts) AS last
+      SELECT site_id, COUNT(*) AS total, COUNT(DISTINCT visitor) AS visitors, MAX(ts) AS latest
       FROM clicks WHERE bot = 0 ${userId ? 'AND user_id = ?' : ''} GROUP BY site_id
-    ) c ON c.site_id = s.id
+    ) c ON c.site_id = s.id LEFT JOIN (
+      SELECT site_id, MAX(last) AS latest FROM old_clicks ${userId ? 'WHERE user_id = ?' : ''} GROUP BY site_id
+    ) o ON o.site_id = s.id
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY ${SITE_SORTS[sort] ?? SITE_SORTS.recent}
   `).all(...args);
@@ -119,9 +121,35 @@ export function recordClick(db, { siteId, userId, visitor, referrer, tag = '', d
   `).run(siteId, userId, ts, visitor, referrer, tag, device, bot ? 1 : 0).lastInsertRowid);
 }
 
+/** Deletes clicks older than `days` and keeps only how many there were and when the last one came. */
 export function pruneClicks(db, days) {
-  if (days > 0) db.prepare('DELETE FROM clicks WHERE ts < ?').run(startOfDaysAgo(days));
+  if (!(days > 0)) return;
+  const before = startOfDaysAgo(days);
+  if (!db.prepare('SELECT 1 FROM clicks WHERE ts < ? LIMIT 1').get(before)) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const kept = db.prepare(`
+      SELECT site_id, user_id, SUM(total) AS total, MAX(last) AS last FROM (
+        SELECT site_id, user_id, total, last FROM old_clicks
+        UNION ALL
+        SELECT site_id, user_id, COUNT(*), MAX(ts) FROM clicks WHERE bot = 0 AND ts < ? GROUP BY site_id, user_id
+      ) GROUP BY site_id, user_id
+    `).all(before);
+    db.exec('DELETE FROM old_clicks');
+    const insert = db.prepare('INSERT INTO old_clicks (site_id, user_id, total, last) VALUES (?, ?, ?, ?)');
+    for (const row of kept) insert.run(row.site_id, row.user_id, row.total, row.last);
+    db.prepare('DELETE FROM clicks WHERE ts < ?').run(before);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
+
+/** Clicks that were deleted for being too old: { total, last }. */
+export const oldClicks = (db, column, id) => db.prepare(
+  `SELECT COALESCE(SUM(total), 0) AS total, MAX(last) AS last FROM old_clicks WHERE ${column === 'user' ? 'user_id' : 'site_id'} = ?`,
+).get(id);
 
 /** Whether another site uses this short name, now or in links shared earlier. */
 const slugTaken = (db, slug, ownId) => Boolean(db.prepare(
@@ -158,7 +186,11 @@ export function readSite(db, body, ownId = 0) {
   const url = parseUrl(values.url);
   if (!values.url) errors.url = 'Paste your affiliate link.';
   else if (!url) errors.url = 'This is not a web address. It should look like https://shop.com/?ref=you';
-  else values.url = url;
+  else {
+    values.url = url;
+    const same = ownId ? null : db.prepare('SELECT name FROM sites WHERE url = ?').get(url);
+    if (same) errors.url = `This link is already added as “${same.name}”.`;
+  }
   if (!values.name && url) values.name = domainOf(url);
   if (!values.name) errors.name = 'Give the site a name.';
   if (values.subid_param && !/^[\w.-]+$/.test(values.subid_param)) {
@@ -243,7 +275,8 @@ export function addUser(db, { email, name, password, role = 'member', status = '
 }
 
 export const listUsers = (db, q = '') => db.prepare(`
-  SELECT u.*, COALESCE(c.total, 0) AS total, c.last AS last
+  SELECT u.*, COALESCE(c.total, 0) AS total,
+    COALESCE(c.last, (SELECT MAX(last) FROM old_clicks o WHERE o.user_id = u.id)) AS last
   FROM users u LEFT JOIN (
     SELECT user_id, COUNT(*) AS total, MAX(ts) AS last FROM clicks WHERE bot = 0 GROUP BY user_id
   ) c ON c.user_id = u.id
@@ -320,7 +353,8 @@ export function attention(db) {
     owed: new Set(balances(db).filter((row) => row.owed > 0).map((row) => row.user_id)).size,
     ending: db.prepare("SELECT id, name, ends_on FROM sites WHERE status = 'active' AND ends_on <> '' AND ends_on <= ? ORDER BY ends_on LIMIT 5").all(localDay(Date.now() + 7 * 86_400_000)),
     unclicked: one(`SELECT COUNT(*) AS n FROM sites s WHERE status = 'active' AND created_at < ?
-      AND NOT EXISTS (SELECT 1 FROM clicks c WHERE c.site_id = s.id AND c.bot = 0)`, Date.now() - 7 * 86_400_000),
+      AND NOT EXISTS (SELECT 1 FROM clicks c WHERE c.site_id = s.id AND c.bot = 0)
+      AND NOT EXISTS (SELECT 1 FROM old_clicks o WHERE o.site_id = s.id)`, Date.now() - 7 * 86_400_000),
   };
 }
 

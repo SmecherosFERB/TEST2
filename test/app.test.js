@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { createApp } from '../src/app.js';
 import { openDb } from '../src/db.js';
-import { balances, pauseEnded } from '../src/store.js';
+import { balances, pauseEnded, pruneClicks } from '../src/store.js';
 import { addParam, cleanTag, csv, html, isBot, localDay, parseAmount, parseUrl, relativeTime } from '../src/util.js';
 
 const BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0 Safari/537.36';
@@ -377,6 +377,12 @@ test('several sites change at once', async () => {
   assert.ok(siteRow('Shop'));
 });
 
+test('the same link is not added twice', async () => {
+  const res = await admin.post('/admin/sites', { name: 'Copy', url: siteRow('Shop').url });
+  assert.equal(res.status, 422);
+  assert.match(await res.text(), /already added as “Shop”/);
+});
+
 test('links that were already shared survive a new short name', async () => {
   const save = (name, slug) => admin.post(`/admin/sites/${siteRow(name).id}`, { name, url: `https://${name.toLowerCase()}.example.com`, slug });
   await admin.post('/admin/sites', { name: 'Before', url: 'https://before.example.com' });
@@ -396,6 +402,24 @@ test('links that were already shared survive a new short name', async () => {
   assert.equal((await visitor.get('/go/after')).status, 302);
   await admin.post(`/admin/sites/${siteRow('Before').id}/delete`);
   assert.equal((await visitor.get('/go/after')).status, 404);
+});
+
+test('a link clicked long ago never looks unclicked', async () => {
+  await admin.post('/admin/sites', { name: 'Veteran', url: 'https://veteran.example.com' });
+  const { id } = siteRow('Veteran');
+  const add = (days, bot = 0) => app.db.prepare("INSERT INTO clicks (site_id, user_id, ts, visitor, bot) VALUES (?, 1, ?, 'v', ?)").run(id, Date.now() - days * 86_400_000, bot);
+  add(500); add(450); add(480, 1);
+  pruneClicks(app.db, 365);
+  add(400);
+  pruneClicks(app.db, 365);
+  pruneClicks(app.db, 365);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM clicks WHERE site_id = ?').get(id).n, 0);
+  assert.deepEqual({ ...app.db.prepare('SELECT total, user_id FROM old_clicks WHERE site_id = ?').get(id) }, { total: 3, user_id: 1 });
+  const last = localDay(Date.now() - 400 * 86_400_000);
+  assert.match(await (await admin.get(`/admin/sites/${id}`)).text(), new RegExp(`No recent clicks\\. 3 older clicks no longer listed, the last on ${last}`));
+  assert.match(await (await admin.get('/admin/sites?clicked=yes&q=veteran')).text(), /data-site/);
+  assert.doesNotMatch(await (await admin.get('/admin/sites?clicked=no&q=veteran')).text(), /data-site/);
+  assert.match(await (await admin.get('/admin/members/1')).text(), /3 older clicks/);
 });
 
 test('an offer pauses itself after its last day', async () => {
