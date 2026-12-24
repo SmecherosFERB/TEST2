@@ -1,0 +1,19 @@
+services:
+  linkdesk:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      # The address visitors use. Tracked links are built from it.
+      BASE_URL: ${BASE_URL:-http://localhost:3000}
+      # Set to 1 only behind a reverse proxy (Caddy, Nginx, Traefik).
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+      # Decides where one day ends and the next begins in the click charts.
+      TZ: ${TZ:-Europe/Bucharest}
+    volumes:
+      - linkdesk-data:/app/data
+
+volumes:
+  linkdesk-data:
